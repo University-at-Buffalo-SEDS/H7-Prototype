@@ -1,0 +1,149 @@
+//! Human-readable formatting shared by the CLI and GUI.
+
+use crate::codec::*;
+use crate::session::BoardPacket;
+
+pub fn uptime(ms: u32) -> String {
+    let s = ms / 1000;
+    format!("{}d {:02}:{:02}:{:02}.{:03}", s / 86400, (s / 3600) % 24, (s / 60) % 60, s % 60, ms % 1000)
+}
+
+pub fn bytes(n: u64) -> String {
+    if n >= 1 << 20 {
+        format!("{:.2} MiB", n as f64 / (1u64 << 20) as f64)
+    } else if n >= 1 << 10 {
+        format!("{:.1} KiB", n as f64 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
+/// RCC_RSR reset-cause bits of the STM32H7.
+pub fn reset_reason(rsr: u32) -> String {
+    const BITS: [(u32, &str); 9] = [
+        (1 << 30, "LPWR"),
+        (1 << 29, "WWDG"),
+        (1 << 28, "IWDG"),
+        (1 << 26, "SFT"),
+        (1 << 23, "POR"),
+        (1 << 22, "PIN"),
+        (1 << 21, "BOR"),
+        (1 << 19, "D2"),
+        (1 << 17, "D1"),
+    ];
+    let names: Vec<_> = BITS.iter().filter(|(b, _)| rsr & b != 0).map(|(_, n)| *n).collect();
+    if names.is_empty() { format!("0x{rsr:08x}") } else { format!("0x{rsr:08x} ({})", names.join("|")) }
+}
+
+pub fn status_lines(s: &H7Status) -> Vec<(String, String)> {
+    let flags = s.flag_names();
+    vec![
+        ("Active slot".into(), slot_name(s.active_slot).into()),
+        ("App version".into(), format_packed_version(s.app_version)),
+        ("Bootloader".into(), s.bootloader_version.to_string()),
+        ("Slot A".into(), format_packed_version(s.slot_a_version)),
+        ("Slot B".into(), format_packed_version(s.slot_b_version)),
+        ("Flags".into(), if flags.is_empty() { "-".into() } else { flags.join(", ") }),
+        ("Capture".into(), capture_state_name(s.capture_state).into()),
+        ("Uptime".into(), uptime(s.uptime_ms)),
+        ("MCU temp".into(), format!("{:.1} °C", s.mcu_temp_c)),
+        ("VDDA".into(), format!("{:.3} V", s.vdda_v)),
+        ("HyperRAM heap free".into(), bytes(s.ext_heap_free_bytes as u64)),
+        ("RTOS pool free".into(), bytes(s.rtos_pool_free_bytes as u64)),
+        ("SD free".into(), bytes(s.sd_free_kib as u64 * 1024)),
+        ("USB rx/tx frames".into(), format!("{} / {}", s.usb_rx_frames, s.usb_tx_frames)),
+        ("USB rx errors".into(), s.usb_rx_errors.to_string()),
+        ("Reset reason".into(), reset_reason(s.reset_reason)),
+    ]
+}
+
+pub fn led_bits(bits: u16) -> String {
+    (0..LED_COUNT).map(|i| if bits & (1 << i) != 0 { '#' } else { '.' }).collect()
+}
+
+/// One-line description of a decoded packet (for `monitor`).
+pub fn packet_line(p: &BoardPacket) -> String {
+    match p {
+        BoardPacket::Status(s) => format!(
+            "H7_STATUS slot={} app={} bl={} A={} B={} flags=[{}] cap={} up={} temp={:.1}C vdda={:.3}V heap={} pool={} usb rx/tx/err={}/{}/{} rsr={} sd_free={}KiB",
+            slot_name(s.active_slot),
+            format_packed_version(s.app_version),
+            s.bootloader_version,
+            format_packed_version(s.slot_a_version),
+            format_packed_version(s.slot_b_version),
+            s.flag_names().join(","),
+            capture_state_name(s.capture_state),
+            uptime(s.uptime_ms),
+            s.mcu_temp_c,
+            s.vdda_v,
+            s.ext_heap_free_bytes,
+            s.rtos_pool_free_bytes,
+            s.usb_rx_frames,
+            s.usb_tx_frames,
+            s.usb_rx_errors,
+            reset_reason(s.reset_reason),
+            s.sd_free_kib
+        ),
+        BoardPacket::AdcSamples(v) => {
+            format!("H7_ADC_SAMPLES {:.4} {:.4} {:.4} {:.4} V", v[0], v[1], v[2], v[3])
+        }
+        BoardPacket::AdcBlock(b) => format!(
+            "H7_ADC_BLOCK capture={} mask=0x{:x} frames={} first={} rate={}Hz",
+            b.capture_id, b.channel_mask, b.frame_count, b.first_frame_index, b.sample_rate_hz
+        ),
+        BoardPacket::CaptureStatus(c) => format!(
+            "H7_CAPTURE_STATUS {} id={} mask=0x{:x} flags=0x{:x} rate={} captured={} dropped={} ring={}/{}KiB sd={}KiB streamed={} sd_err={} file={} elapsed={}ms",
+            capture_state_name(c.state),
+            c.capture_id,
+            c.channel_mask,
+            c.flags,
+            c.sample_rate_hz,
+            c.frames_captured,
+            c.frames_dropped,
+            c.ring_used_kib,
+            c.ring_size_kib,
+            c.sd_written_kib,
+            c.frames_streamed,
+            c.sd_errors,
+            c.file_name(),
+            c.elapsed_ms
+        ),
+        BoardPacket::LedState(l) => format!(
+            "H7_LED_STATE mode={} pattern={} leds={} step={} loops={}",
+            led_mode_name(l.mode),
+            l.pattern_id,
+            led_bits(l.led_bits),
+            l.step_index,
+            l.loops_done
+        ),
+        BoardPacket::DacStatus(d) => {
+            let ch = |c: &DacChannelStatus| {
+                format!(
+                    "{}{} amp={:.3} off={:.3} f={:.2}Hz duty={:.2} table={}",
+                    waveform_name(c.waveform),
+                    if c.running != 0 { "(run)" } else { "" },
+                    c.amplitude_v,
+                    c.offset_v,
+                    c.actual_frequency_hz,
+                    c.duty,
+                    c.table_len
+                )
+            };
+            format!("H7_DAC_STATUS ch1: {} | ch2: {}", ch(&d.channels[0]), ch(&d.channels[1]))
+        }
+        BoardPacket::Config(c) => format!(
+            "H7_CONFIG mask=0x{:x} flags=0x{:x} capture={}Hz live={}Hz gain={:?} offset={:?} status={}ms sd_chunk={}KiB ring={}KiB",
+            c.channel_mask,
+            c.flags,
+            c.capture_rate_hz,
+            c.live_rate_hz,
+            c.gain,
+            c.offset_v,
+            c.status_period_ms,
+            c.sd_chunk_kib,
+            c.ring_kib
+        ),
+        BoardPacket::Other { type_name, len } => format!("{type_name} ({len} bytes)"),
+        BoardPacket::DecodeError { type_name, error } => format!("{type_name} DECODE ERROR: {error}"),
+    }
+}

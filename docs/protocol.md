@@ -1,0 +1,248 @@
+# H7 Prototype host protocol
+
+Everything here is little-endian and packed. Every structured payload starts
+with a `version` byte (currently `1`). Receivers reject an unknown version or a
+wrong length. The schema is `config/sedsnet.json`; numeric IDs are in the
+generated `App/Inc/sedsnet_ids.h` (`tools/gen_sedsnet_ids.py`).
+
+## 1. Link: SEDSnet over USB CDC
+
+The board enumerates as a USB CDC-ACM device (VID 0x0483, PID 0x5740,
+product "H7 Prototype"). The serial line settings are ignored.
+
+Each SEDSnet frame is wrapped in the same envelope the gateway board uses on
+its UART uplink and GroundStation calls `raw_uart`:
+
+```
++------+------+--------+--------+------------------------+
+| 0xA5 | 0x5A | len_lo | len_hi | SEDSnet packed frame   |
++------+------+--------+--------+------------------------+
+```
+
+- `len` is the payload length (1..2048).
+- The last 4 bytes of every SEDSnet frame are a CRC32 (IEEE/zlib) of the
+  preceding bytes, stored little-endian. A receiver that loses sync scans
+  forward for `A5 5A` and accepts a candidate only when that CRC matches.
+- Text logs from firmware use the `A7 7A` magic with the same header (ASCII
+  payload). Hosts may display or ignore them.
+
+Both ends create their `usb` side with `max_frame_bytes = 2048`
+(`seds_router_add_side_packed_small_packets`), so SEDSnet chunks larger frames
+such as discovery/schema announcements (~5 KB). Each chunk is a complete frame
+with its own CRC32 and fits the envelope.
+
+Router setup on the host:
+- hostname `UI`
+- one side `usb` with `reliable_enabled=true`
+- `router.periodic(0)` every ~5 ms
+
+The board's hostname is `H7`. It announces discovery on connect.
+
+## 2. Board -> host data (endpoint `H7_HOST_UI`)
+
+### H7_STATUS (64 B, ~1 Hz)
+| off | type | field |
+|---|---|---|
+| 0 | u8 | version = 1 |
+| 1 | u8 | active_slot (0 = A, 1 = B, 255 = unknown) |
+| 2 | u8 | flags: b0 boot pending confirm, b1 SD present, b2 SD mounted, b3 USB host connected, b4 SEDSnet encryption on, b5 HyperRAM OK, b6 HyperFlash OK |
+| 3 | u8 | capture_state (see H7_CAPTURE_STATUS) |
+| 4 | u32 | uptime_ms |
+| 8 | u32 | app_version (packed `major<<24 \| minor<<16 \| patch<<8 \| build`) |
+| 12 | u32 | bootloader_version (LaunchCore bootloader version integer) |
+| 16 | u32 | slot_a_version (packed) |
+| 20 | u32 | slot_b_version (packed) |
+| 24 | u32 | ext_heap_free_bytes (HyperRAM heap) |
+| 28 | u32 | rtos_pool_free_bytes |
+| 32 | f32 | mcu_temp_c |
+| 36 | f32 | vdda_v |
+| 40 | u32 | usb_rx_frames |
+| 44 | u32 | usb_tx_frames |
+| 48 | u32 | usb_rx_errors (CRC/framing) |
+| 52 | u32 | reset_reason (RCC_RSR snapshot) |
+| 56 | u32 | sd_free_kib |
+| 60 | u32 | reserved (0) |
+
+### H7_ADC_SAMPLES (4 × f32)
+Calibrated volts for BUFFER1..BUFFER4, sent at `live_rate_hz` while live
+streaming is on: `volts = (code / 65535 * 3.0) * gain[ch] + offset[ch]`. The
+ADC reference is the 3.0 V REF3430.
+
+### H7_ADC_BLOCK (dynamic, header 16 B + samples, total <= 496 B)
+| off | type | field |
+|---|---|---|
+| 0 | u8 | version = 1 |
+| 1 | u8 | channel_mask (bit n = BUFFER(n+1)) |
+| 2 | u16 | frame_count |
+| 4 | u32 | first_frame_index (since capture start; gaps mean dropped frames) |
+| 8 | u32 | sample_rate_hz |
+| 12 | u32 | capture_id |
+| 16 | u16[] | `frame_count × popcount(channel_mask)` raw 16-bit codes, frame-interleaved, ascending channel order |
+
+### H7_CAPTURE_STATUS (48 B)
+| off | type | field |
+|---|---|---|
+| 0 | u8 | version |
+| 1 | u8 | state: 0 idle, 1 running, 2 stopping/flushing, 3 error |
+| 2 | u8 | channel_mask |
+| 3 | u8 | flags: b0 to SD, b1 stream to host |
+| 4 | u32 | capture_id |
+| 8 | u32 | sample_rate_hz |
+| 12 | u32 | frames_captured |
+| 16 | u32 | frames_dropped (ring overflow) |
+| 20 | u32 | ring_used_kib |
+| 24 | u32 | ring_size_kib |
+| 28 | u32 | sd_written_kib |
+| 32 | u32 | frames_streamed |
+| 36 | u32 | sd_errors |
+| 40 | u32 | file_index (`CAP_<capture_id>_<file_index>.BIN`) |
+| 44 | u32 | elapsed_ms |
+
+### H7_LED_STATE (12 B)
+`u8 version, u8 mode (0 static, 1 sequence, 2 pattern), u8 pattern_id,
+u8 reserved, u16 led_bits (bit n = LED(n+1)), u16 step_index, u32 loops_done`
+
+### H7_DAC_STATUS (48 B)
+`u8 version, u8 reserved[3]`, then two 20-byte channel records (channel 1 at
+offset 4, channel 2 at offset 24):
+`u8 waveform, u8 running, u16 table_len, f32 amplitude_v, f32 offset_v,
+f32 actual_frequency_hz, f32 duty`. Bytes 44..47 are reserved.
+
+### H7_CONFIG (64 B) — the same layout is used by H7_CONFIG_SET
+| off | type | field |
+|---|---|---|
+| 0 | u8 | version |
+| 1 | u8 | channel_mask (default capture/live channels) |
+| 2 | u8 | flags: b0 live stream on, b1 start capture on boot, b2 capture to SD by default, b3 stream captures to host by default |
+| 3 | u8 | reserved |
+| 4 | u32 | capture_rate_hz (1..50000 frames/s; one frame = one scan of the enabled channels) |
+| 8 | u32 | live_rate_hz (H7_ADC_SAMPLES rate, 0..200) |
+| 12 | f32[4] | gain |
+| 28 | f32[4] | offset_v |
+| 44 | u32 | status_period_ms (100..10000) |
+| 48 | u32 | sd_chunk_kib (SD write unit, 16..1024, power of two) |
+| 52 | u32 | ring_kib (HyperRAM capture ring, 1024..49152) |
+| 56 | u8[8] | reserved |
+
+The board persists the config in the LaunchCore persistent store (key
+`0x48374346`, "H7CF").
+
+## 3. Host -> board commands (endpoint `H7_PROTOTYPE`)
+
+### H7_LED_COMMAND (dynamic, 12 + 4·steps bytes, steps <= 64)
+| off | type | field |
+|---|---|---|
+| 0 | u8 | version |
+| 1 | u8 | op: 0 SET, 1 PLAY_SEQUENCE, 2 PLAY_PATTERN, 3 STOP |
+| 2 | u16 | mask (SET: LEDs to change) |
+| 4 | u16 | values (SET: 1 = on) |
+| 6 | u8 | pattern_id (PLAY_PATTERN): 0 chase, 1 blink all, 2 RGB cycle, 3 heartbeat, 4 binary counter |
+| 7 | u8 | repeat (0 = forever) |
+| 8 | u16 | step_count (PLAY_SEQUENCE) |
+| 10 | u16 | period_ms (PLAY_PATTERN step period; 0 = default 200) |
+| 12 | {u16 led_bits, u16 duration_ms}[step_count] | steps |
+
+LED map:
+- LED1..3 = RGB LED D2 (R, G, B)
+- LED4..6 = RGB LED D11
+- LED7..9 = RGB LED D12
+
+The exact colour order per LED follows the schematic; the UI labels them
+LED1..LED9.
+
+### H7_DAC_COMMAND (32 B)
+`u8 version, u8 channel (1|2), u8 waveform (0 off, 1 DC, 2 sine, 3 square,
+4 triangle, 5 sawtooth), u8 reserved, f32 amplitude_v (peak), f32 offset_v,
+f32 frequency_hz, f32 duty (0..1, square)`. Bytes 20..31 are reserved.
+
+The output is clamped to 0..3.0 V (VREF+) at the DAC pin.
+
+### H7_CAPTURE_COMMAND (32 B)
+| off | type | field |
+|---|---|---|
+| 0 | u8 | version |
+| 1 | u8 | op: 1 start, 2 stop, 3 report status |
+| 2 | u8 | channel_mask (0 = config default) |
+| 3 | u8 | flags: b0 to SD, b1 stream to host, b7 use config defaults for flags |
+| 4 | u32 | sample_rate_hz (0 = config default) |
+| 8 | u32 | duration_ms (0 = until stop) |
+| 12 | u32 | stream_decimation (1 = every frame) |
+| 16 | char[16] | label (NUL-padded, informational) |
+
+### H7_CONFIG_SET (64 B)
+Same layout as H7_CONFIG. The board validates the fields, applies them,
+persists them, and answers with H7_CONFIG.
+
+### H7_SYSTEM_COMMAND (16 B)
+`u8 version, u8 op, u8 reserved[14]`. Ops:
+- 1 reboot
+- 2 reboot into bootloader recovery (USART2)
+- 3 send status now
+- 4 send config now
+- 5 restore default config
+- 6 remount SD
+- 7 confirm the running image now (LaunchCore)
+
+## 4. OTA over SEDSnet (P2P stream, board port 4510)
+
+The host binds a stream port in 49152..65535 and calls
+`open_p2p_stream_to_hostname("H7", 4510, src_port)`. It sends one request at a
+time and waits for its response.
+
+Requests:
+| op | payload | meaning |
+|---|---|---|
+| 0x05 STATUS | — | query slots/versions |
+| 0x01 BEGIN | `u32 total_len, u8 kind` | kind 0 = application image (`.launchcore.img` linked for the inactive slot), 1 = LaunchCore bundle (bootloader update, `.lcbundle`) |
+| 0x02 CHUNK | `u32 offset, data[1..448]` | offset == expected_offset, multiple of 32; data length multiple of 32 except the final chunk |
+| 0x03 FINISH | — | validate and arm; the board resets ~500 ms after an OK response |
+| 0x04 ABORT | — | abandon |
+
+Response (32 B):
+`u8 op|0x80, u8 status, u16 reserved, u32 expected_offset, u32 max_chunk,
+u8 active_slot, u8 target_slot, u16 reserved, u32 target_slot_base,
+u32 active_app_version, u32 bootloader_version, u32 reserved`
+
+Status codes:
+- 0 ok
+- 1 bad message
+- 2 bad state
+- 3 bad offset
+- 4 no space
+- 5 storage error
+- 6 bad image
+- 7 internal
+- 8 image linked for the wrong slot (send the other variant)
+
+Application images are position dependent because they execute in place
+from HyperFlash. The build produces `H7-Prototype.slotA.launchcore.img` and
+`H7-Prototype.slotB.launchcore.img`. The host calls STATUS and sends the
+variant whose header `slot_base_addr` equals `target_slot_base`. The board
+also checks that header on the first chunk and rejects a mismatch with status
+8.
+
+After reset the bootloader validates the pending slot (CRC32 + SHA-256) and
+boots it. The application confirms itself after 10 s of healthy running (or
+on system op 7). Three unconfirmed boots roll back to the previous slot.
+
+A bootloader update is a LaunchCore bundle carrying only a bootloader. It is
+staged in internal flash and applied by the running bootloader on the next
+reset, from RAM. It requires `bootloader_version` greater than the running
+bootloader's and an HMAC-SHA256 signature keyed with the build's
+`BOOTLOADER_SIGNING_KEY` (see README). A power loss while the bootloader
+rewrites itself needs an ST-Link to recover.
+
+## 5. Bootloader recovery (USART2 via the ST-Link VCP, 115200 8N1)
+
+The ActuatorBoard26 "LCRP" protocol:
+- Frame: `u32 magic 0x5052434C, u8 version 1, u8 opcode, u16 length, u32 offset, u32 crc32`, then the payload.
+- The CRC32 covers the first 12 header bytes, then the payload.
+- Opcodes: INFO 1, BEGIN 2 (offset = image size), DATA 3 (offset must equal expected; multiple of 16 except the last), FINISH 4, ABORT 5, RESET 6.
+- Responses use `opcode | 0x80`. The header `offset` field carries the status. The payload is `{u32 expected_offset, u32 slot_a_size}`.
+
+Recovery always installs a slot-A-linked image. The bootloader enters
+recovery when:
+- the metadata is blank or invalid,
+- no valid slot exists,
+- the app requested it (system op 2), or
+- the host sends a valid INFO frame within 300 ms of reset.

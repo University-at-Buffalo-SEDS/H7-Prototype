@@ -1,0 +1,60 @@
+/* H7 Prototype application, linked for slot @H7_SLOT_NAME@ (generated from
+ * cmake/linker/app.ld.in). Executes in place from HyperFlash.
+ *
+ *   FLASH_SLOT  code/rodata, image header precedes it (LaunchCore, 0x400 B)
+ *   ITCM        HyperFlash programming routines (.itcm_text), copied at boot
+ *   DTCM        boot mailbox (64 B, NOLOAD), MSP stack, hot data (.dtcm_bss)
+ *   AXI SRAM    .data/.bss, ThreadX/USBX pools (DMA reachable, cached)
+ *   SRAM1/2     .dma_buffer: MPU non-cacheable (ADC DMA)
+ *   HYPERRAM    .ext_bss, heap (malloc + SEDSnet TLSF), capture ring
+ */
+ENTRY(Reset_Handler)
+MEMORY
+{
+  FLASH_SLOT (rx) : ORIGIN = @H7_VECTOR_TABLE@, LENGTH = @H7_SLOT_CODE_SIZE@
+  ITCM (rwx)      : ORIGIN = 0x00000000, LENGTH = 64K
+  DTCM (rw)       : ORIGIN = 0x20000000, LENGTH = 128K
+  AXI (rw)        : ORIGIN = 0x24000000, LENGTH = 320K
+  SRAM12 (rw)     : ORIGIN = 0x30000000, LENGTH = 32K
+  HYPERRAM (rw)   : ORIGIN = 0x70000000, LENGTH = 64M
+}
+
+_estack = ORIGIN(DTCM) + LENGTH(DTCM);
+_Min_Heap_Size = 0x0;
+_Min_Stack_Size = 0x4000;
+__ext_heap_size = 16M;
+
+SECTIONS
+{
+  .isr_vector : { . = ALIGN(1024); __Vectors = .; KEEP(*(.isr_vector)) . = ALIGN(4); } >FLASH_SLOT
+  .text : { . = ALIGN(4); *(.text) *(.text*) *(.glue_7) *(.glue_7t) *(.eh_frame) KEEP(*(.init)) KEEP(*(.fini)) . = ALIGN(4); _etext = .; } >FLASH_SLOT
+  .rodata : { . = ALIGN(4); *(.rodata) *(.rodata*) . = ALIGN(4); } >FLASH_SLOT
+  .ARM.extab : { *(.ARM.extab* .gnu.linkonce.armextab.*) } >FLASH_SLOT
+  .ARM : { __exidx_start = .; *(.ARM.exidx*) __exidx_end = .; } >FLASH_SLOT
+  .preinit_array : { PROVIDE_HIDDEN(__preinit_array_start = .); KEEP(*(.preinit_array*)) PROVIDE_HIDDEN(__preinit_array_end = .); } >FLASH_SLOT
+  .init_array : { PROVIDE_HIDDEN(__init_array_start = .); KEEP(*(SORT(.init_array.*))) KEEP(*(.init_array*)) PROVIDE_HIDDEN(__init_array_end = .); } >FLASH_SLOT
+  .fini_array : { PROVIDE_HIDDEN(__fini_array_start = .); KEEP(*(SORT(.fini_array.*))) KEEP(*(.fini_array*)) PROVIDE_HIDDEN(__fini_array_end = .); } >FLASH_SLOT
+
+  /* Copied by SystemInit (App/Src/system_xip.c) before anything runs from it. */
+  .itcm_text : { . = ALIGN(8); __itcm_start = .; . = . + 0x100; *(.itcm_text) *(.itcm_text*) . = ALIGN(8); __itcm_end = .; } >ITCM AT> FLASH_SLOT
+  __itcm_load = LOADADDR(.itcm_text);
+
+  _sidata = LOADADDR(.data);
+  .data : { . = ALIGN(4); _sdata = .; *(.data) *(.data*) *(.RamFunc) *(.RamFunc*) . = ALIGN(4); _edata = .; } >AXI AT> FLASH_SLOT
+  .bss (NOLOAD) : { . = ALIGN(4); _sbss = .; __bss_start__ = _sbss; *(.bss) *(.bss*) *(COMMON) . = ALIGN(4); _ebss = .; __bss_end__ = _ebss; } >AXI
+  ._user_heap_stack (NOLOAD) : { . = ALIGN(8); PROVIDE(end = .); PROVIDE(_end = .); . = . + _Min_Heap_Size; . = ALIGN(8); } >AXI
+
+  .boot_mailbox (NOLOAD) : { . = ALIGN(4); KEEP(*(.boot_mailbox)) . = 64; } >DTCM
+  .dtcm_bss (NOLOAD) : { . = ALIGN(8); __dtcm_bss_start = .; *(.dtcm_bss) *(.dtcm_bss*) . = ALIGN(8); __dtcm_bss_end = .; } >DTCM
+  ._msp_stack (NOLOAD) : { . = ALIGN(8); . = . + _Min_Stack_Size; . = ALIGN(8); } >DTCM
+
+  .dma_buffer (NOLOAD) : { . = ALIGN(32); __dma_buffer_start = .; *(.dma_buffer) *(.dma_buffer*) . = ALIGN(32); __dma_buffer_end = .; } >SRAM12
+
+  .ext_bss (NOLOAD) : { . = ALIGN(32); __ext_bss_start = .; *(.ext_bss) *(.ext_bss*) . = ALIGN(32); __ext_bss_end = .; } >HYPERRAM
+  .ext_heap (NOLOAD) : { . = ALIGN(32); __ext_heap_start = .; . = . + __ext_heap_size; __ext_heap_end = .; } >HYPERRAM
+  .capture_ring (NOLOAD) : { . = ALIGN(4096); __capture_ring_start = .; . = ORIGIN(HYPERRAM) + LENGTH(HYPERRAM); __capture_ring_end = .; } >HYPERRAM
+
+  .ARM.attributes 0 : { *(.ARM.attributes) }
+}
+ASSERT(ORIGIN(FLASH_SLOT) % 1024 == 0, "vector table must be 1 KiB aligned on Cortex-M7")
+ASSERT(__dma_buffer_end <= 0x30008000, "DMA buffers exceed the non-cacheable SRAM1/2 MPU region")

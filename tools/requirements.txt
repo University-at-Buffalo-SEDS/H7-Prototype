@@ -1,0 +1,2 @@
+# Python dependencies for build.py and tools/ (installed into .venv by build.py)
+pyserial>=3.5

@@ -94,7 +94,10 @@ So stage 2 also works as the unbrick path.
 
 Requirements:
 - `STM32_Programmer_CLI` (STM32CubeCLT or CubeProgrammer)
-- `pip install pyserial`
+- Python dependencies (`tools/requirements.txt`, currently pyserial) need no manual install:
+  - On first use `build.py` creates `.venv` in the repo and installs them into it. It uses your system `uv` when that is on PATH, and otherwise falls back to `python3 -m venv` + pip.
+  - It reinstalls only when `tools/requirements.txt` changes, and runs itself (plus CMake's Python steps) inside that environment.
+  - `--no-venv` or `H7_NO_VENV=1` uses the current Python instead; `./build.py clean --venv` deletes the environment.
 - the Arm GCC toolchain and Rust with the `thumbv7em-none-eabihf` target (SEDSnet is fetched and built by CMake)
 
 ## OTA over SEDSnet (USB)

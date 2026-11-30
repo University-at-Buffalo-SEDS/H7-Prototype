@@ -1,0 +1,1248 @@
+{
+  "endpoints": [
+    {
+      "rust": "FillSdCard",
+      "name": "SD_CARD",
+      "doc": "Fill-system SD-card logging on DAQ; not storage on the Actuator board.",
+      "id": 100
+    },
+    {
+      "rust": "ActuatorGroundStation",
+      "name": "GROUND_STATION",
+      "doc": "Data destined for the groundstation"
+    },
+    {
+      "rust": "ActuatorFlightController",
+      "name": "FLIGHT_CONTROLLER",
+      "doc": "Data destined for the Flight Computer"
+    },
+    {
+      "rust": "ActuatorValveBoard",
+      "name": "VALVE_BOARD",
+      "doc": "Data destined for the Valve Board"
+    },
+    {
+      "rust": "ActuatorAbort",
+      "name": "ABORT",
+      "doc": "Endpoint For abort commands"
+    },
+    {
+      "rust": "ActuatorFlightState",
+      "name": "FLIGHT_STATE",
+      "doc": "Flight state updates"
+    },
+    {
+      "rust": "ActuatorHeartBeat",
+      "name": "HEART_BEAT",
+      "doc": "Endpoint for heartbeat messages",
+      "broadcast_mode": "Default"
+    },
+    {
+      "rust": "ActuatorActuatorBoard",
+      "name": "ACTUATOR_BOARD",
+      "doc": "Actuator board endpoint"
+    },
+    {
+      "rust": "ActuatorAvBayUnderglowOwner",
+      "name": "AV_BAY_UNDERGLOW_OWNER",
+      "doc": "Boards that own the persistent avionics-bay underglow variable"
+    },
+    {
+      "rust": "FillValvePressureLog",
+      "name": "VALVE_PRESSURE_LOG",
+      "doc": "Only the DAQ pressure batch recorder; does not subscribe to general SD_CARD traffic."
+    },
+    {
+      "rust": "ActuatorRecoveryDAQ",
+      "name": "BOARD_RECOVERY_DAQ",
+      "id": 2006,
+      "doc": "Dedicated read-only board-state query. No legacy command endpoint receives this protocol."
+    },
+    {
+      "rust": "H7Prototype",
+      "name": "H7_PROTOTYPE",
+      "doc": "H7 prototype board command endpoint (LED, DAC, capture, config, system)."
+    },
+    {
+      "rust": "H7HostUi",
+      "name": "H7_HOST_UI",
+      "doc": "Host-side H7 prototype UI (USB CDC link); receives board data and status."
+    }
+  ],
+  "types": [
+    {
+      "rust": "ActuatorGenericError",
+      "name": "GENERIC_ERROR",
+      "doc": "Generic Error: Dynamic string payload (human-readable error message).",
+      "class": "Error",
+      "element": {
+        "kind": "Dynamic",
+        "data_type": "String"
+      },
+      "endpoints": [
+        "FillSdCard",
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Unordered",
+      "priority": 0
+    },
+    {
+      "rust": "ActuatorGpsData",
+      "name": "GPS_DATA",
+      "doc": "GPS Data: 3 \u00d7 float32 elements (latitude, longitude, altitude).",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 3
+      },
+      "endpoints": [
+        "ActuatorGroundStation",
+        "FillSdCard",
+        "ActuatorFlightController"
+      ],
+      "reliable": "Off",
+      "priority": 0,
+      "id": 100
+    },
+    {
+      "rust": "ActuatorGyroData",
+      "name": "GYRO_DATA",
+      "doc": "Gyro Data: 3 \u00d7 float32 elements (x, y, z). Logged only to GroundStation.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 3
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Off",
+      "priority": 0
+    },
+    {
+      "rust": "ActuatorAccelData",
+      "name": "ACCEL_DATA",
+      "doc": "Accel Data: 3 \u00d7 float32 elements (x, y, z). Logged only to GroundStation.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 3
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Off",
+      "priority": 0
+    },
+    {
+      "rust": "ActuatorBatteryVoltage",
+      "name": "BATTERY_VOLTAGE",
+      "doc": "Battery Voltage: 1 \u00d7 float32 element.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 1
+      },
+      "endpoints": [
+        "ActuatorGroundStation",
+        "FillSdCard"
+      ],
+      "reliable": "Unordered",
+      "priority": 0
+    },
+    {
+      "rust": "ActuatorBatteryCurrent",
+      "name": "BATTERY_CURRENT",
+      "doc": "Battery Current: 1 \u00d7 float32 element.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 1
+      },
+      "endpoints": [
+        "ActuatorGroundStation",
+        "FillSdCard"
+      ],
+      "reliable": "Unordered",
+      "priority": 0
+    },
+    {
+      "rust": "ActuatorBarometerData",
+      "name": "BAROMETER_DATA",
+      "doc": "Barometer Data: 3 \u00d7 float32 elements (alt, prs, tmp). Logged only to GroundStation.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 3
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Off",
+      "priority": 0,
+      "id": 104
+    },
+    {
+      "rust": "ActuatorAbort",
+      "name": "ABORT",
+      "doc": "Abort: Dynamic string payload (reason / code / message).",
+      "class": "Error",
+      "element": {
+        "kind": "Dynamic",
+        "data_type": "String"
+      },
+      "endpoints": [
+        "ActuatorAbort",
+        "FillSdCard"
+      ],
+      "reliable": "Unordered",
+      "priority": 0
+    },
+    {
+      "rust": "ActuatorFuelFlow",
+      "name": "FUEL_FLOW",
+      "doc": "Fuel Flow: 1 \u00d7 float32 element.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 1
+      },
+      "endpoints": [
+        "ActuatorGroundStation",
+        "FillSdCard"
+      ],
+      "reliable": "Off",
+      "priority": 0
+    },
+    {
+      "rust": "ActuatorValveCommand",
+      "name": "VALVE_COMMAND",
+      "doc": "Valve Command: 1 \u00d7 uint8 element (command).",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 1
+      },
+      "endpoints": [
+        "ActuatorGroundStation",
+        "ActuatorValveBoard"
+      ],
+      "reliable": "Ordered",
+      "priority": 200
+    },
+    {
+      "rust": "ActuatorFlightCommand",
+      "name": "FLIGHT_COMMAND",
+      "doc": "Flight Command: 1 \u00d7 uint8 element (command).",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 1
+      },
+      "endpoints": [
+        "ActuatorGroundStation",
+        "FillSdCard",
+        "ActuatorFlightController"
+      ],
+      "reliable": "Ordered",
+      "priority": 200
+    },
+    {
+      "rust": "ActuatorFuelTankPressure",
+      "name": "FUEL_TANK_PRESSURE",
+      "doc": "Fuel Tank Pressure: 1 \u00d7 float32 element.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 1
+      },
+      "endpoints": [
+        "ActuatorGroundStation",
+        "FillSdCard"
+      ],
+      "reliable": "Off",
+      "priority": 0
+    },
+    {
+      "rust": "ActuatorFlightState",
+      "name": "FLIGHT_STATE",
+      "doc": "Flight State: 1 \\u00d7 uint8 element. Network values (contract set a): 0 Startup, 1 Idle, 2 Fill, 6 Armed, 7 Launch, 13 Landed, 15 Aborted, 16 InFlight.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 1
+      },
+      "endpoints": [
+        "ActuatorFlightState",
+        "FillSdCard",
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Ordered",
+      "priority": 16
+    },
+    {
+      "rust": "ActuatorHeartbeat",
+      "name": "HEARTBEAT",
+      "doc": "Heartbeat: No payload.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "NoData",
+        "count": 0
+      },
+      "endpoints": [
+        "ActuatorHeartBeat",
+        "ActuatorGroundStation",
+        "ActuatorFlightController"
+      ],
+      "reliable": "Off",
+      "priority": 255,
+      "id": 106
+    },
+    {
+      "rust": "ActuatorWarning",
+      "name": "WARNING",
+      "doc": "Warning: Dynamic string payload (human-readable warning text).",
+      "class": "Warning",
+      "element": {
+        "kind": "Dynamic",
+        "data_type": "String"
+      },
+      "endpoints": [
+        "FillSdCard",
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Unordered",
+      "priority": 0
+    },
+    {
+      "rust": "ActuatorMessageData",
+      "name": "MESSAGE_DATA",
+      "doc": "Message Data: Dynamic string payload (free-form log message).",
+      "class": "Data",
+      "element": {
+        "kind": "Dynamic",
+        "data_type": "String"
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Off",
+      "priority": 0,
+      "id": 105
+    },
+    {
+      "rust": "ActuatorActuatorCommand",
+      "name": "ACTUATOR_COMMAND",
+      "doc": "Commands to be sent to the actuator board (1 u8)",
+      "reliable": "Ordered",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 1
+      },
+      "endpoints": [
+        "ActuatorActuatorBoard",
+        "ActuatorGroundStation"
+      ],
+      "priority": 200
+    },
+    {
+      "rust": "ActuatorUmbilicalStatus",
+      "name": "UMBILICAL_STATUS",
+      "doc": "The status of the umbilical setup (valves, actuator position, ingnighter state, etc)(2 u8's valve, position)",
+      "reliable": "Ordered",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 2
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ],
+      "priority": 200
+    },
+    {
+      "rust": "ActuatorKG1000",
+      "name": "KG1000",
+      "doc": "1000kg loadcell values (1 float32)",
+      "reliable": "Off",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 1
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ],
+      "priority": 16
+    },
+    {
+      "rust": "ActuatorKG50",
+      "name": "KG50",
+      "doc": "50kg Loadcell (1 float32)",
+      "reliable": "Off",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 1
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ],
+      "priority": 16
+    },
+    {
+      "rust": "ActuatorGpsSatelliteNumber",
+      "name": "GPS_SATELLITE_NUMBER",
+      "doc": "(1 x U8) The number of satelites the gps sees in the sky.",
+      "reliable": "Off",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 1
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ],
+      "priority": 0
+    },
+    {
+      "rust": "ActuatorEulerAngles",
+      "name": "EULER_ANGLES",
+      "doc": "Initial condition euler angles: 3 x float32 values.",
+      "reliable": "Unordered",
+      "priority": 0,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 3
+      },
+      "endpoints": [
+        "FillSdCard",
+        "ActuatorGroundStation"
+      ]
+    },
+    {
+      "rust": "ActuatorOrderedMessage",
+      "name": "ORDERED_MESSAGE",
+      "doc": "Ordered Message: MessageData variant for responses to manual commands and critical state changes.",
+      "reliable": "Ordered",
+      "priority": 0,
+      "class": "Data",
+      "element": {
+        "kind": "Dynamic",
+        "data_type": "String"
+      },
+      "endpoints": [
+        "FillSdCard",
+        "ActuatorGroundStation"
+      ]
+    },
+    {
+      "rust": "ActuatorAscentState",
+      "name": "ASCENT_STATE",
+      "doc": "Ascent State: Quaternion vector (4 x 1 x float32) and shared state (2 x 1 x float32). Logged only to GroundStation.",
+      "reliable": "Off",
+      "priority": 0,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 6
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ]
+    },
+    {
+      "rust": "ActuatorDescentState",
+      "name": "DESCENT_STATE",
+      "doc": "Descent State: low pass coordinates (2 x 1 x float32) and shared state (2 x 1 x float32). Logged only to GroundStation.",
+      "reliable": "Off",
+      "priority": 0,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 4
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ]
+    },
+    {
+      "rust": "ActuatorAscentBiases",
+      "name": "ASCENT_BIASES",
+      "doc": "Ascent Biases: pre-launch command to update biases of Ascent KF (4 x float32).",
+      "reliable": "Unordered",
+      "priority": 0,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 4
+      },
+      "endpoints": [
+        "FillSdCard",
+        "ActuatorGroundStation",
+        "ActuatorFlightController"
+      ]
+    },
+    {
+      "rust": "ActuatorGyroLocal",
+      "name": "GYRO_LOCAL",
+      "doc": "Gyro Data: 3 \u00d7 float32 elements (x, y, z). Logged only to SD.",
+      "reliable": "Off",
+      "priority": 0,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 3
+      },
+      "endpoints": [
+        "FillSdCard"
+      ]
+    },
+    {
+      "rust": "ActuatorAccelLocal",
+      "name": "ACCEL_LOCAL",
+      "doc": "Accel Data: 3 \u00d7 float32 elements (x, y, z). Logged only to SD.",
+      "reliable": "Off",
+      "priority": 0,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 3
+      },
+      "endpoints": [
+        "FillSdCard"
+      ]
+    },
+    {
+      "rust": "ActuatorIMUData",
+      "name": "IMU_DATA",
+      "doc": "Accel and Gyro Data: 6 \u00d7 float32 elements (ax, ay, az, gx, gy, gz). Logged only to GroundStation.",
+      "reliable": "Off",
+      "priority": 0,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 6
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ],
+      "id": 101
+    },
+    {
+      "rust": "ActuatorIMULocal",
+      "name": "IMU_LOCAL",
+      "doc": "Accel and Gyro Data: 6 \u00d7 float32 elements (ax, ay, az, gx, gy, gz). Logged only to SD.",
+      "reliable": "Off",
+      "priority": 0,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 6
+      },
+      "endpoints": [
+        "FillSdCard"
+      ]
+    },
+    {
+      "rust": "ActuatorBarometerLocal",
+      "name": "BAROMETER_LOCAL",
+      "doc": "Barometer Data: 3 \u00d7 float32 elements (alt, prs, tmp). Logged only to SD.",
+      "reliable": "Off",
+      "priority": 0,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 3
+      },
+      "endpoints": [
+        "FillSdCard"
+      ]
+    },
+    {
+      "rust": "ActuatorAscentLocal",
+      "name": "ASCENT_LOCAL",
+      "doc": "Ascent State: Quaternion vector (4 x 1 x float32) and shared state (2 x 1 x float32). Logged only to SD.",
+      "reliable": "Off",
+      "priority": 0,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 6
+      },
+      "endpoints": [
+        "FillSdCard"
+      ]
+    },
+    {
+      "rust": "ActuatorDescentLocal",
+      "name": "DESCENT_LOCAL",
+      "doc": "Descent State: low pass coordinates (2 x 1 x float32) and shared state (2 x 1 x float32). Logged only to SD.",
+      "reliable": "Off",
+      "priority": 0,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 4
+      },
+      "endpoints": [
+        "FillSdCard"
+      ]
+    },
+    {
+      "rust": "ActuatorAvBayUnderglow",
+      "name": "AV_BAY_UNDERGLOW",
+      "doc": "Persistent avionics-bay underglow network variable (0 off, 1 on).",
+      "reliable": "Unordered",
+      "priority": 16,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 1
+      },
+      "endpoints": [
+        "ActuatorAvBayUnderglowOwner"
+      ]
+    },
+    {
+      "rust": "FlightBuzzer",
+      "name": "FLIGHT_BUZZER",
+      "doc": "Persistent Flight Computer startup-buzzer enable variable.",
+      "reliable": "Unordered",
+      "priority": 16,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 1
+      },
+      "endpoints": [
+        "ActuatorFlightController"
+      ]
+    },
+    {
+      "rust": "Reserved135",
+      "name": "RESERVED_135",
+      "doc": "Reserved legacy rate ID; telemetry rates are compile-time board settings.",
+      "reliable": "Ordered",
+      "priority": 16,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 1
+      },
+      "endpoints": []
+    },
+    {
+      "rust": "Reserved136",
+      "name": "RESERVED_136",
+      "doc": "Reserved legacy rate ID; telemetry rates are compile-time board settings.",
+      "reliable": "Ordered",
+      "priority": 16,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 1
+      },
+      "endpoints": []
+    },
+    {
+      "rust": "DaqLoadcellCalibration",
+      "name": "DAQ_LOADCELL_CALIBRATION",
+      "doc": "DAQ calibration [KG1000 slope, KG1000 intercept, IADC slope, IADC intercept].",
+      "reliable": "Ordered",
+      "priority": 16,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 4
+      },
+      "endpoints": [
+        "FillSdCard"
+      ]
+    },
+    {
+      "rust": "DaqKg50Calibration",
+      "name": "DAQ_KG50_CALIBRATION",
+      "doc": "KG50 calibration [c0,c1,c2,c3,c4,x0,tare]; kg=sum(ci*(raw-x0)^i)-tare.",
+      "reliable": "Ordered",
+      "priority": 16,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 7
+      },
+      "endpoints": [
+        "FillSdCard"
+      ]
+    },
+    {
+      "rust": "DaqLogClock",
+      "name": "DAQ_LOG_CLOCK",
+      "doc": "Retained DAQ log session: two little-endian u64 values (session ID, T+20s UTC deadline); zeros reset to normal recording.",
+      "reliable": "Ordered",
+      "priority": 16,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 16
+      },
+      "endpoints": [
+        "FillSdCard"
+      ]
+    },
+    {
+      "rust": "DaqAdcTemperature",
+      "name": "DAQ_ADC_TEMPERATURE",
+      "doc": "MCP3564R die temperature in Celsius; NaN means unavailable.",
+      "reliable": "Off",
+      "priority": 16,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 1
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ]
+    },
+    {
+      "rust": "DaqThermalCalibration",
+      "name": "DAQ_THERMAL_CALIBRATION",
+      "doc": "Raw offset compensation [KG1000 reference C, raw/C, KG50 reference C, raw/C]. Subtract slope*(T-reference) before mass calibration.",
+      "reliable": "Ordered",
+      "priority": 16,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 4
+      },
+      "endpoints": [
+        "FillSdCard"
+      ]
+    },
+    {
+      "name": "DAQ_FILTER_CALIBRATION",
+      "doc": "Load-cell low-pass time constants [KG1000 ms, KG50 ms]; 0 disables, maximum 2000 ms.",
+      "reliable": "Ordered",
+      "priority": 16,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 2
+      },
+      "endpoints": [
+        "FillSdCard"
+      ],
+      "rust": "DaqFilterCalibration"
+    },
+    {
+      "rust": "DaqSarVoltages",
+      "name": "DAQ_SAR_VOLTAGES",
+      "doc": "SAR_IN1..8 connector volts, nominal 3.3V reference; NaN unavailable.",
+      "reliable": "Off",
+      "priority": 0,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 8
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ]
+    },
+    {
+      "rust": "DaqSdadcVoltages",
+      "name": "DAQ_SDADC_VOLTAGES",
+      "doc": "MCP CH2,CH3,CH4,CH5,HVAIN1(CH6),HVAIN2(CH7) connector volts; HVAIN includes 11x divider; NaN unavailable/stale.",
+      "reliable": "Off",
+      "priority": 0,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 6
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ]
+    },
+    {
+      "rust": "DaqCurrentSense",
+      "name": "DAQ_CURRENT_SENSE",
+      "doc": "J7 volts, J8 volts, J7 amps, J8 amps. TMCS1108A1B nominal midpoint zero and 50mV/A.",
+      "reliable": "Off",
+      "priority": 0,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 4
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ]
+    },
+    {
+      "rust": "DaqPowerMonitor",
+      "name": "DAQ_POWER_MONITOR",
+      "doc": "VMON ADC volts, IMON ADC volts, VMAIN volts, input amps. Nominal component scaling; low-current IMON is approximate.",
+      "reliable": "Off",
+      "priority": 0,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 4
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ]
+    },
+    {
+      "rust": "DaqKg50Input",
+      "name": "DAQ_KG50_INPUT",
+      "doc": "Managed source: 0 AMP2/CH1, 1 P6 differential CH2-CH3. Selected input uses the fast scan.",
+      "reliable": "Ordered",
+      "priority": 16,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 1
+      },
+      "endpoints": [
+        "FillSdCard"
+      ]
+    },
+    {
+      "rust": "DaqKg50Selected",
+      "name": "DAQ_KG50_SELECTED",
+      "doc": "[source, raw] for selected alternate KG50 input; source 1 is P6 CH2-CH3 volts. Source tag prevents mixing input calibrations.",
+      "reliable": "Off",
+      "priority": 16,
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 2
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ]
+    },
+    {
+      "rust": "BoardHealth",
+      "name": "BOARD_HEALTH",
+      "doc": "Version 1: 24 uint32 board diagnostic words. Optional capabilities; nominal uptime ticks/hz, reset, allocation, transport and SD counters.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt32",
+        "count": 24
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Off",
+      "priority": 0
+    },
+    {
+      "rust": "ValvePressureSdV1",
+      "name": "VALVE_PRESSURE_SD_V1",
+      "doc": "DAQ-only 250 Hz pressure log: four samples, little-endian uptime_ms u64, UTC_ms u64, first sequence u32, then four (ADC u16, PSI f32) records at 4 ms spacing. Raw and converted values; not a GroundStation stream.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 44
+      },
+      "endpoints": [
+        "FillValvePressureLog"
+      ],
+      "reliable": "Unordered",
+      "priority": 0
+    },
+    {
+      "rust": "DaqLoadcellChamber",
+      "name": "DAQ_LOADCELL_CHAMBER",
+      "doc": "One KG1000 network slot: [uncalibrated KG1000, OMEGA PX309-1KG5V chamber psig (connector V * 200), chamber connector volts]. Only fresh assigned pressure; no extra packet slot.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 3
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Off",
+      "priority": 16
+    },
+    {
+      "rust": "DaqSdHealth",
+      "name": "DAQ_SD_HEALTH",
+      "doc": "DAQ SD status: flags, successful sector-write/flush ages in milliseconds (UINT32_MAX never), init stage/retries, accepted/completed retry token, init failures. Retry completion is an attempt, not proof of writing.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt32",
+        "count": 8
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Off",
+      "priority": 0
+    },
+    {
+      "rust": "DaqInputHealth",
+      "name": "DAQ_INPUT_HEALTH",
+      "doc": "DAQ live input faults, 1 Hz and early on a new episode: active and latched fault masks, u16 episode counters, VMAIN/chamber/P6 mV, configured levels. Layout in daq_input_faults.h. Warnings only.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt32",
+        "count": 10
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Off",
+      "priority": 0
+    },
+    {
+      "rust": "DaqSdRetry",
+      "name": "DAQ_SD_RETRY",
+      "doc": "Explicit authenticated GS/RRLS request to retry DAQ SD initialization. One nonzero UInt32 token; direct handler, never replayed as a managed variable; no formatting permission.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt32",
+        "count": 1
+      },
+      "endpoints": [
+        "FillSdCard"
+      ],
+      "reliable": "Unordered",
+      "priority": 240
+    },
+    {
+      "rust": "DaqDacCommand",
+      "name": "DAQ_DAC_COMMAND",
+      "doc": "GS DAC command v1, 32 LE bytes; see DAQ docs/dac-validation.md. Lease keepalive; enable only in Startup/Idle.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 32
+      },
+      "endpoints": [
+        "FillSdCard"
+      ],
+      "reliable": "Off",
+      "priority": 200
+    },
+    {
+      "rust": "DaqDacStatus",
+      "name": "DAQ_DAC_STATUS",
+      "doc": "DAQ DAC status v1, 80 LE bytes: gate, per-channel active, applied wave, off reason, output and ADC4 readback volts.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 80
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Off",
+      "priority": 16
+    },
+    {
+      "rust": "DaqLaunchLogStatus",
+      "name": "DAQ_LAUNCH_LOG_STATUS",
+      "doc": "Actual DAQ SD launch session, stored close UTC milliseconds, receiver accepted clock revision (each UInt64 lo/hi), flags: services, ready, deadline anchored, cutoff reached, matching raw/telemetry launch handles open, final flush pending. Receipt is not proof of application: compare exact pair and revision.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt32",
+        "count": 7
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Off",
+      "priority": 0
+    },
+    {
+      "rust": "BoardRecoveryRequest",
+      "name": "BOARD_RECOVERY_REQUEST",
+      "id": 200,
+      "doc": "App-only manual query/recovery v1. Exact32LE bytes. Caller must supply exactly one explicit board endpoint; no broadcast default. Recovery requires current persisted boot generation, abort epoch, fresh primary request and issuer session.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 32
+      },
+      "endpoints": [],
+      "reliable": "Unordered",
+      "priority": 200
+    },
+    {
+      "rust": "BoardStateStatus",
+      "name": "BOARD_STATE_STATUS",
+      "id": 201,
+      "doc": "App-only recovery readback v1. Exact40LE bytes; echoed request nonce and issuer session, actual state/abort epoch and commanded GPIO/servo register mask. Not physical valve-position proof or protocolACK confirmation.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 40
+      },
+      "endpoints": [
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Unordered",
+      "priority": 200
+    },
+    {
+      "rust": "H7Status",
+      "name": "H7_STATUS",
+      "doc": "H7 board status v1, 64 LE bytes; layout in docs/protocol.md.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 64
+      },
+      "endpoints": [
+        "H7HostUi",
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Off",
+      "priority": 50
+    },
+    {
+      "rust": "H7AdcSamples",
+      "name": "H7_ADC_SAMPLES",
+      "doc": "H7 live calibrated BUFFER1..4 volts at the configured live rate.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "Float32",
+        "count": 4
+      },
+      "endpoints": [
+        "H7HostUi",
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Off",
+      "priority": 10
+    },
+    {
+      "rust": "H7AdcBlock",
+      "name": "H7_ADC_BLOCK",
+      "doc": "H7 capture stream block v1: 16-byte header + interleaved u16 ADC codes.",
+      "class": "Data",
+      "element": {
+        "kind": "Dynamic",
+        "data_type": "UInt8"
+      },
+      "endpoints": [
+        "H7HostUi",
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Off",
+      "priority": 5
+    },
+    {
+      "rust": "H7CaptureStatus",
+      "name": "H7_CAPTURE_STATUS",
+      "doc": "H7 capture state v1, 48 LE bytes.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 48
+      },
+      "endpoints": [
+        "H7HostUi",
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Off",
+      "priority": 40
+    },
+    {
+      "rust": "H7LedState",
+      "name": "H7_LED_STATE",
+      "doc": "H7 LED/sequencer state v1, 12 LE bytes.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 12
+      },
+      "endpoints": [
+        "H7HostUi",
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Off",
+      "priority": 30
+    },
+    {
+      "rust": "H7DacStatus",
+      "name": "H7_DAC_STATUS",
+      "doc": "H7 DAC output state v1, 48 LE bytes.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 48
+      },
+      "endpoints": [
+        "H7HostUi",
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Off",
+      "priority": 30
+    },
+    {
+      "rust": "H7Config",
+      "name": "H7_CONFIG",
+      "doc": "H7 active DAQ configuration v1, 64 LE bytes (board -> host).",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 64
+      },
+      "endpoints": [
+        "H7HostUi",
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Unordered",
+      "priority": 60
+    },
+    {
+      "rust": "H7LedCommand",
+      "name": "H7_LED_COMMAND",
+      "doc": "H7 LED set/sequence/pattern command v1 (dynamic, <= 268 bytes).",
+      "class": "Data",
+      "element": {
+        "kind": "Dynamic",
+        "data_type": "UInt8"
+      },
+      "endpoints": [
+        "H7Prototype"
+      ],
+      "reliable": "Unordered",
+      "priority": 120
+    },
+    {
+      "rust": "H7DacCommand",
+      "name": "H7_DAC_COMMAND",
+      "doc": "H7 DAC waveform command v1, 32 LE bytes.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 32
+      },
+      "endpoints": [
+        "H7Prototype"
+      ],
+      "reliable": "Unordered",
+      "priority": 120
+    },
+    {
+      "rust": "H7CaptureCommand",
+      "name": "H7_CAPTURE_COMMAND",
+      "doc": "H7 capture start/stop command v1, 32 LE bytes.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 32
+      },
+      "endpoints": [
+        "H7Prototype"
+      ],
+      "reliable": "Unordered",
+      "priority": 120
+    },
+    {
+      "rust": "H7ConfigSet",
+      "name": "H7_CONFIG_SET",
+      "doc": "H7 DAQ configuration write v1, 64 LE bytes (host -> board).",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 64
+      },
+      "endpoints": [
+        "H7Prototype"
+      ],
+      "reliable": "Unordered",
+      "priority": 120
+    },
+    {
+      "rust": "H7SystemCommand",
+      "name": "H7_SYSTEM_COMMAND",
+      "doc": "H7 system command v1, 16 LE bytes (reboot, recovery, status, config).",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 16
+      },
+      "endpoints": [
+        "H7Prototype"
+      ],
+      "reliable": "Unordered",
+      "priority": 150
+    }
+  ]
+}
