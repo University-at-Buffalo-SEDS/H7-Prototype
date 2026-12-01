@@ -20,6 +20,8 @@ Examples
                    --key-file ~/h7-keys/e2e.key  # docs/flight-keys.md
   ./build.py keygen --output ~/h7-keys/signing.key
   ./build.py protect --profile wrp --bor-level 3  # dry run: prints the option-byte plan
+  ./build.py symbols                        # bring-up variables: addresses + read commands
+  ./build.py decode bootinfo dump.txt       # decode memory read back with STM32_Programmer_CLI
   ./build.py flash                          # build + bootloader + app
   ./build.py flash --stage app --no-build   # re-install only the app
   ./build.py flash --stage bootloader --erase-persist
@@ -49,6 +51,7 @@ REPO_ROOT = Path(__file__).resolve().parent
 TOOLS_DIR = REPO_ROOT / "tools"
 sys.path.insert(0, str(TOOLS_DIR))
 
+import bringup  # noqa: E402
 import flight_keys  # noqa: E402
 import option_bytes  # noqa: E402
 import stlink  # noqa: E402
@@ -70,6 +73,11 @@ ARTIFACTS = (BOOTLOADER_ELF, BOOTLOADER_BIN, APP_ELF, APP_SLOT_B_ELF, SLOT_A_IMA
 DEVICE_ID = stlink.STM32H735_DEVICE_ID
 CUBECLT_GCC_GLOB = "/opt/ST/STM32CubeCLT_*/GNU-tools-for-STM32/bin"
 UI_BINARY = REPO_ROOT / "ui" / "target" / "release" / ("h7-ui.exe" if os.name == "nt" else "h7-ui")
+
+# Rollback test images (--test-crash-after-ms) must reset before the earliest
+# link-up confirm, BOOT_CONFIRM_LINK_MIN_MS in App/Inc/boot_confirm.h.
+TEST_CRASH_MIN_MS = 1000
+TEST_CRASH_MAX_MS = 5000
 
 PERSIST_CONTENTS = ("the persistent store (LaunchCore persistent records and board settings "
                     "such as calibration)")
@@ -216,6 +224,7 @@ class BuildOptions:
     signing_key: Optional[Path] = None
     sedsnet_ref: str = "main"
     watchdog: bool = True
+    test_crash_after_ms: int = 0
     generator: str = "Ninja"
     toolchain: Optional[Path] = None
     repo_root: Path = REPO_ROOT
@@ -256,6 +265,12 @@ def options_from_args(args: argparse.Namespace) -> BuildOptions:
     bl_version = getattr(args, "bootloader_version", None)
     if bl_version is not None and bl_version < 2:
         raise FriendlyError("--bootloader-version must be an integer >= 2")
+    crash_ms = getattr(args, "test_crash_after_ms", None) or 0
+    if crash_ms and not TEST_CRASH_MIN_MS <= crash_ms < TEST_CRASH_MAX_MS:
+        raise FriendlyError(f"--test-crash-after-ms must be {TEST_CRASH_MIN_MS}..{TEST_CRASH_MAX_MS - 1} "
+                            "(before the earliest link-up confirm)")
+    if crash_ms and getattr(args, "flight", False):
+        raise FriendlyError("--test-crash-after-ms makes a rollback test image; never in a flight build")
     key_file = _abs(getattr(args, "key_file", None))
     if key_file is not None and not getattr(args, "encryption", False):
         raise FriendlyError("--key-file only applies with --encryption")
@@ -271,6 +286,7 @@ def options_from_args(args: argparse.Namespace) -> BuildOptions:
         generator=getattr(args, "generator", "Ninja") or "Ninja",
         toolchain=_abs(getattr(args, "toolchain", None)),
         flight=bool(getattr(args, "flight", False)),
+        test_crash_after_ms=crash_ms,
     )
     for label, path in (("--key-file", opts.key_file), ("--signing-key", opts.signing_key)):
         if path is not None and not path.is_file():
@@ -288,6 +304,8 @@ def configure_command(opts: BuildOptions) -> list[str]:
         f"-DENABLE_BOARD_WATCHDOG={'ON' if opts.watchdog else 'OFF'}",
         f"-DSEDSNET_GIT_REF={opts.sedsnet_ref}",
         f"-DH7_FLIGHT_BUILD={'ON' if opts.flight else 'OFF'}",
+        # Always explicit, so a rollback test image never lingers in the cache.
+        f"-DH7_TEST_CRASH_AFTER_MS={opts.test_crash_after_ms}",
         # CMake's packaging/signing steps run with the same (venv) interpreter.
         f"-DPython3_EXECUTABLE={sys.executable}",
     ]
@@ -423,10 +441,14 @@ def do_build(ui: UI, opts: BuildOptions) -> Path:
 def summarize_build(ui: UI, build_dir: Path) -> None:
     settings = [(key, cache_value(build_dir, key)) for key in (
         "LAUNCHCORE_APP_VERSION", "H7_BOOTLOADER_VERSION", "H7_ENABLE_ENCRYPTION",
-        "ENABLE_BOARD_WATCHDOG", "SEDSNET_GIT_REF", "H7_FLIGHT_BUILD")]
+        "ENABLE_BOARD_WATCHDOG", "SEDSNET_GIT_REF", "H7_FLIGHT_BUILD", "H7_TEST_CRASH_AFTER_MS")]
     shown = ", ".join(f"{k}={v}" for k, v in settings if v is not None)
     if shown:
         ui.say("info", f"Configuration: {shown}")
+    crash = cache_value(build_dir, "H7_TEST_CRASH_AFTER_MS")
+    if crash not in (None, "0"):
+        ui.say("warn", f"ROLLBACK TEST IMAGE: the application resets itself {crash} ms after boot and never "
+                       "confirms. Install it only over OTA to the inactive slot (docs/bringup.md).")
     missing = []
     for name in ARTIFACTS:
         path = build_dir / name
@@ -639,8 +661,10 @@ def do_flash(ui: UI, args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------------------
 
 def ota_command(ui_binary: Path, port: str, package: Path, encrypt: bool,
-                key_file: Optional[Path]) -> list[str]:
+                key_file: Optional[Path], bootloader: bool = False) -> list[str]:
     cmd = [str(ui_binary), "ota", "--port", port, str(package)]
+    if bootloader:
+        cmd.append("--bootloader")
     if encrypt:
         cmd.append("--encrypt")
     if key_file is not None:
@@ -672,7 +696,11 @@ def do_ota(ui: UI, args: argparse.Namespace) -> None:
     if key_file is not None and not key_file.is_file():
         raise FriendlyError(f"--key-file {key_file} does not exist")
     binary = ensure_ui_binary(ui)
-    run(ui, ota_command(binary, args.port, package, args.encrypt, key_file), what="h7-ui ota")
+    if args.bootloader:
+        ui.say("warn", "Bootloader update: keep the ST-Link attached and the supply stable "
+                       "(docs/bringup.md, step g).")
+    run(ui, ota_command(binary, args.port, package, args.encrypt, key_file, args.bootloader),
+        what="h7-ui ota")
     ui.say("ok", "OTA finished.")
 
 
@@ -800,6 +828,53 @@ def do_protect(ui: UI, args: argparse.Namespace) -> None:
             print(f"     confirmation required: type {step.confirmation!r}")
 
 
+def nm_text(elf: Path, runner=None) -> Optional[str]:
+    if not elf.is_file():
+        return None
+    runner = runner or subprocess.run
+    nm = shutil.which("arm-none-eabi-nm") or "arm-none-eabi-nm"
+    try:
+        result = runner([nm, "-S", str(elf)], capture_output=True, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise FriendlyError(f"arm-none-eabi-nm failed on {elf}: {error}")
+    return result.stdout
+
+
+def do_symbols(ui: UI, args: argparse.Namespace, runner=None) -> None:
+    """Print where the bring-up checklist's values live (docs/bringup.md)."""
+    build_dir = REPO_ROOT / "build" / build_dir_name(args)
+    if runner is None:
+        ensure_toolchain_on_path(ui)
+    images = {"bootloader": nm_text(build_dir / BOOTLOADER_ELF, runner), "app": nm_text(build_dir / APP_ELF, runner)}
+    if all(text is None for text in images.values()):
+        raise FriendlyError(f"No ELFs in {build_dir}. Run ./build.py build{mode_flag(build_dir)} first.")
+    cli = stlink.find_programmer_cli(getattr(args, "stm32prog_cli", None)) or "STM32_Programmer_CLI"
+    ui.say("info", f"Symbols from {build_dir} (read live with SWD attached; HOTPLUG does not reset or halt).")
+    ui.say("info", f"Boot-info block: 0x{bringup.BOOT_INFO_ADDR:08X} ({bringup.BOOT_INFO_SIZE} bytes, written "
+                   "by the bootloader before the jump): "
+                   + " ".join(bringup.hotplug_read(cli, bringup.BOOT_INFO_ADDR, bringup.BOOT_INFO_SIZE)))
+    for image, name, symbol, expect, count in bringup.symbol_rows(images):
+        if images[image] is None:
+            ui.say("warn", f"{image:10} {name}: {image} ELF missing")
+        elif symbol is None:
+            ui.say("warn", f"{image:10} {name}: {'not found' if count == 0 else f'{count} definitions'}")
+        else:
+            offset = bringup.aligned_span(symbol.address, symbol.size)[2]
+            ui.say("ok", f"{image:10} {name} @ 0x{symbol.address:08X} ({symbol.size} B): {expect}")
+            print("           " + " ".join(bringup.hotplug_read(cli, symbol.address, symbol.size))
+                  + (f"   (byte {offset} of the first word, little-endian)" if offset else ""))
+
+
+def do_decode(ui: UI, args: argparse.Namespace) -> None:
+    source = sys.stdin.buffer.read() if args.file == "-" else Path(args.file).read_bytes()
+    try:
+        fields = bringup.DECODERS[args.kind](bringup.load_dump(source))
+    except bringup.DecodeError as error:
+        raise FriendlyError(f"{args.kind}: {error}")
+    for key, value in fields.items():
+        print(f"{key:20} {value}")
+
+
 def test_command() -> list[str]:
     return [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]
 
@@ -840,6 +915,9 @@ def add_build_options(sp: argparse.ArgumentParser) -> None:
                     help="SEDSnet branch (default main).")
     sp.add_argument("--no-watchdog", action="store_true",
                     help="Disable the board watchdog (diagnostic builds).")
+    sp.add_argument("--test-crash-after-ms", type=int, metavar="MS",
+                    help=f"Bring-up rollback test image: reset MS ({TEST_CRASH_MIN_MS}-{TEST_CRASH_MAX_MS - 1}) "
+                         "after boot, before confirming. Refused with --flight.")
 
 
 def make_parser() -> argparse.ArgumentParser:
@@ -883,6 +961,8 @@ def make_parser() -> argparse.ArgumentParser:
     o.add_argument("file", nargs="?", help=f"Package (default build/<Debug|Release>/{PACKAGE}).")
     o.add_argument("--encrypt", action="store_true", help="Encrypt the OTA session.")
     o.add_argument("--key-file", help="Encryption key file passed to h7-ui.")
+    o.add_argument("--bootloader", action="store_true",
+                   help="Install the package's bootloader bundle instead of the application.")
 
     c = sub.add_parser("clean", help="Remove build/ (or only build/Debug|Release).")
     add_mode(c)
@@ -902,6 +982,13 @@ def make_parser() -> argparse.ArgumentParser:
     pr.add_argument("--stm32prog-connect", default="port=SWD mode=UR",
                     help="Connect arguments shown in the plan (default \"port=SWD mode=UR\").")
     pr.add_argument("--apply", action="store_true", help="Not implemented (refused): see docs/flash-protection.md.")
+    sy = sub.add_parser("symbols", help="Bring-up variables: ELF addresses and STM32_Programmer_CLI read "
+                                        "commands (prints only; docs/bringup.md).")
+    add_mode(sy)
+    sy.add_argument("--stm32prog-cli", help="STM32_Programmer_CLI path shown in the commands.")
+    de = sub.add_parser("decode", help="Decode memory read back with STM32_Programmer_CLI (-r32 text or raw).")
+    de.add_argument("kind", choices=sorted(bringup.DECODERS))
+    de.add_argument("file", help="Dump file, or - for stdin.")
     sub.add_parser("test", help="Run the Python unit tests.")
     pk = sub.add_parser("package", help=f"Re-run mkpackage to rebuild {PACKAGE}.")
     add_mode(pk)
@@ -915,7 +1002,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     handlers = {"build": lambda: do_build(ui, options_from_args(args)), "flash": lambda: do_flash(ui, args),
                 "ota": lambda: do_ota(ui, args), "clean": lambda: do_clean(ui, args),
                 "test": lambda: do_test(ui, args), "package": lambda: do_package(ui, args),
-                "keygen": lambda: do_keygen(ui, args), "protect": lambda: do_protect(ui, args)}
+                "keygen": lambda: do_keygen(ui, args), "protect": lambda: do_protect(ui, args),
+                "symbols": lambda: do_symbols(ui, args), "decode": lambda: do_decode(ui, args)}
     try:
         handlers[args.cmd]()
     except FriendlyError as error:

@@ -31,6 +31,14 @@
 #define SERVICE_PRIORITY 9u
 #define SERVICE_PERIOD_MS 5u
 
+/* Bring-up rollback test (docs/bringup.md, step f): an image built with
+ * H7_TEST_CRASH_AFTER_MS resets itself before it can confirm. 0 = off. */
+#ifndef H7_TEST_CRASH_AFTER_MS
+#define H7_TEST_CRASH_AFTER_MS 0u
+#endif
+_Static_assert(H7_TEST_CRASH_AFTER_MS < BOOT_CONFIRM_LINK_MIN_MS,
+               "H7_TEST_CRASH_AFTER_MS must reset before the earliest link-up confirm");
+
 extern uint32_t __Vectors[];
 extern size_t ext_heap_used(void);
 extern size_t ext_heap_capacity(void);
@@ -274,6 +282,13 @@ VOID h7_service_thread_entry(ULONG arg)
             s_config_now = false;
             publish_config();
         }
+#if H7_TEST_CRASH_AFTER_MS > 0
+        if (!s_boot_confirmed && now >= H7_TEST_CRASH_AFTER_MS) {
+            h7_log("H7_TEST_CRASH_AFTER_MS: simulated crash before confirm");
+            tx_thread_sleep(20);
+            NVIC_SystemReset();
+        }
+#endif
         if (!s_boot_confirmed && (int32_t)(now - next_confirm_try) >= 0) {
             const boot_confirm_inputs_t in = {
                 .uptime_ms = now,

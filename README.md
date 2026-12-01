@@ -131,7 +131,7 @@ ui/target/release/h7-ui ota --port ... --bootloader build/Debug/H7-Prototype.boo
 **Bootloader updates:**
 - The bundle is staged in internal flash and applied by the bootloader from RAM on the next reset.
 - It is accepted only if `H7_BOOTLOADER_VERSION` is higher than the running bootloader's version.
-- It must carry an HMAC-SHA256 signature made with `config/dev_bootloader_signing.key`. That key is **for development only**; set `--signing-key` for real use.
+- It must carry an HMAC-SHA256 signature made with `config/dev_bootloader_signing.key`. That key is **for development only**; flight builds use keys outside the repository (`./build.py build --flight`, see `docs/flight-keys.md`).
 - A power loss during the few hundred milliseconds of the rewrite needs an ST-Link to recover.
 
 Protocol details: `docs/protocol.md`.
@@ -146,6 +146,15 @@ ui/target/release/h7-ui --encrypt --key-file config/dev_e2e.key
 This enables SEDSnet end-to-end encryption (FORCE_ALL, key id 0x48370001).
 - The firmware registers a native provider (`App/Src/sedsnet_hw_crypto.c`) running SEDSnet's HMAC-SHA256 stream/tag scheme on the H735 **HASH accelerator**.
 - The host uses SEDSnet's software implementation of the same scheme with the same key.
+
+## Flight builds
+
+`./build.py build --flight --encryption --signing-key <file> --key-file <file>` builds into
+`build/Flight` with keys kept outside the repository, and refuses the in-repo development keys
+(by path and by fingerprint), group/world-readable key files and `--no-watchdog`. Generate keys
+with `./build.py keygen --output ~/h7-keys/signing.key`. Details, storage and rotation:
+`docs/flight-keys.md`. Bring-up order for a new board: `docs/bringup.md`. Option-byte
+protection proposal: `docs/flash-protection.md`.
 
 ## Board functions (all from the UI)
 

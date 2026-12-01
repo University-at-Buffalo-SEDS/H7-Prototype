@@ -27,6 +27,7 @@ find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
 # ------------------------------------------------------------------ options
 option(ENABLE_BOARD_WATCHDOG "Start IWDG1 with task progress gating" ON)
+option(H7_FLIGHT_BUILD "Flight build: Release only, refuses the in-repo development keys (docs/flight-keys.md)" OFF)
 option(H7_ENABLE_ENCRYPTION "SEDSnet end-to-end encryption (FORCE_ALL) with the HASH-accelerated provider" OFF)
 set(H7_ENCRYPTION_KEY_FILE "${CMAKE_SOURCE_DIR}/config/dev_e2e.key" CACHE FILEPATH
     "64 hex chars: SEDSnet E2E key (key id 0x48370001)")
@@ -37,11 +38,22 @@ set(H7_BOOTLOADER_SIGNING_KEY_FILE "${CMAKE_SOURCE_DIR}/config/dev_bootloader_si
 if(NOT H7_BOOTLOADER_VERSION MATCHES "^[0-9]+$" OR H7_BOOTLOADER_VERSION LESS 2)
     message(FATAL_ERROR "H7_BOOTLOADER_VERSION must be an integer >= 2")
 endif()
+set(H7_TEST_CRASH_AFTER_MS "0" CACHE STRING
+    "Bring-up rollback test only: reset this many ms after boot, before the image can confirm (0 = off)")
+if(NOT H7_TEST_CRASH_AFTER_MS MATCHES "^[0-9]+$")
+    message(FATAL_ERROR "H7_TEST_CRASH_AFTER_MS must be a non-negative integer")
+endif()
+if(NOT H7_TEST_CRASH_AFTER_MS EQUAL 0)
+    if(H7_FLIGHT_BUILD)
+        message(FATAL_ERROR "H7_TEST_CRASH_AFTER_MS is a bring-up test image; never in a flight build")
+    endif()
+    message(WARNING "H7_TEST_CRASH_AFTER_MS=${H7_TEST_CRASH_AFTER_MS}: this application resets itself "
+                    "before confirming (rollback test image, docs/bringup.md)")
+endif()
 if(NOT LAUNCHCORE_APP_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
     message(FATAL_ERROR "LAUNCHCORE_APP_VERSION must look like 1.2.3")
 endif()
 
-option(H7_FLIGHT_BUILD "Flight build: Release only, refuses the in-repo development keys (docs/flight-keys.md)" OFF)
 include(cmake/flight_keys.cmake)
 if(H7_FLIGHT_BUILD)
     if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
