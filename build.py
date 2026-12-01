@@ -19,6 +19,7 @@ Examples
   ./build.py build --flight --encryption --signing-key ~/h7-keys/signing.key \
                    --key-file ~/h7-keys/e2e.key  # docs/flight-keys.md
   ./build.py keygen --output ~/h7-keys/signing.key
+  ./build.py protect --profile wrp --bor-level 3  # dry run: prints the option-byte plan
   ./build.py flash                          # build + bootloader + app
   ./build.py flash --stage app --no-build   # re-install only the app
   ./build.py flash --stage bootloader --erase-persist
@@ -49,6 +50,7 @@ TOOLS_DIR = REPO_ROOT / "tools"
 sys.path.insert(0, str(TOOLS_DIR))
 
 import flight_keys  # noqa: E402
+import option_bytes  # noqa: E402
 import stlink  # noqa: E402
 import venv_bootstrap  # noqa: E402
 from lc_formats import FormatError, parse_image_header  # noqa: E402
@@ -749,6 +751,55 @@ def do_keygen(ui: UI, args: argparse.Namespace) -> None:
     ui.say("info", "Back it up offline and record the fingerprint (docs/flight-keys.md).")
 
 
+def parse_decode_args(items: list[str]) -> dict[str, int]:
+    registers = {}
+    for item in items:
+        name, _, value = item.partition("=")
+        name = name.strip().upper()
+        if name not in option_bytes.REGISTERS or not value:
+            raise FriendlyError(f"--decode {item!r}: use REG=0xVALUE with REG one of "
+                                + ", ".join(option_bytes.REGISTERS))
+        try:
+            registers[name] = int(value, 0) & 0xFFFFFFFF
+        except ValueError:
+            raise FriendlyError(f"--decode {item!r}: {value!r} is not a number")
+    return registers
+
+
+def do_protect(ui: UI, args: argparse.Namespace) -> None:
+    """Dry run only: print what an option-byte change would do (docs/flash-protection.md).
+    Nothing here connects to a device."""
+    if args.apply:
+        raise FriendlyError("Applying option bytes is not implemented: this is a proposal "
+                            "(docs/flash-protection.md). WRP/RDP 1 need a reviewed apply step; RDP level 2 "
+                            "is permanent and needs Rylan's explicit decision.")
+    if args.decode:
+        registers = parse_decode_args(args.decode)
+        for line in option_bytes.describe(registers):
+            ui.say("info", line)
+        for problem in option_bytes.preflight(registers) if "OPTSR" in registers else []:
+            ui.say("warn", f"Would refuse to change protection: {problem}")
+        return
+    cli = stlink.find_programmer_cli(args.stm32prog_cli) or "STM32_Programmer_CLI"
+    try:
+        the_plan = option_bytes.plan(args.profile, args.bor_level, args.board or "", cli, args.stm32prog_connect)
+    except option_bytes.OptionBytesError as error:
+        raise FriendlyError(str(error))
+    ui.say("warn", f"DRY RUN ({args.profile}): nothing is sent to the board. Expected end state: "
+                   + ", ".join(f"{k}={v}" for k, v in the_plan.expected.items()))
+    for warning in the_plan.warnings:
+        ui.say("warn", warning)
+    for index, step in enumerate(the_plan.steps, 1):
+        kind = "WRITE" if step.writes else "read"
+        ui.say("step", f"{index}. [{kind}] {step.title}")
+        if step.command:
+            print("     " + " ".join(shlex.quote(c) for c in step.command))
+        if step.note:
+            print(f"     ({step.note})")
+        if step.confirmation:
+            print(f"     confirmation required: type {step.confirmation!r}")
+
+
 def test_command() -> list[str]:
     return [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]
 
@@ -838,6 +889,19 @@ def make_parser() -> argparse.ArgumentParser:
     c.add_argument("--venv", action="store_true", help="Remove the project .venv instead of build output.")
     k = sub.add_parser("keygen", help="Create a random flight key file outside the repository (mode 600).")
     k.add_argument("--output", required=True, help="New key file (must not exist; outside the repository).")
+    pr = sub.add_parser("protect", help="Dry run: print the option-byte protection plan "
+                                        "(docs/flash-protection.md). Never touches the board.")
+    pr.add_argument("--profile", choices=option_bytes.PROFILES, default="wrp",
+                    help="wrp = write-protect sector 0; rdp1 = + readout level 1; rdp2 = + PERMANENT level 2.")
+    pr.add_argument("--bor-level", type=int, choices=sorted(option_bytes.BOR_THRESHOLDS),
+                    help="Also set the brown-out reset level (0-3).")
+    pr.add_argument("--board", help="Board name, used in the RDP 2 typed confirmation and backup file names.")
+    pr.add_argument("--decode", action="append", metavar="REG=0xVALUE",
+                    help="Decode register values read elsewhere (OPTSR, WPSN, PRAR, SCAR, BOOT); repeatable.")
+    pr.add_argument("--stm32prog-cli", help="STM32_Programmer_CLI path shown in the plan.")
+    pr.add_argument("--stm32prog-connect", default="port=SWD mode=UR",
+                    help="Connect arguments shown in the plan (default \"port=SWD mode=UR\").")
+    pr.add_argument("--apply", action="store_true", help="Not implemented (refused): see docs/flash-protection.md.")
     sub.add_parser("test", help="Run the Python unit tests.")
     pk = sub.add_parser("package", help=f"Re-run mkpackage to rebuild {PACKAGE}.")
     add_mode(pk)
@@ -851,7 +915,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     handlers = {"build": lambda: do_build(ui, options_from_args(args)), "flash": lambda: do_flash(ui, args),
                 "ota": lambda: do_ota(ui, args), "clean": lambda: do_clean(ui, args),
                 "test": lambda: do_test(ui, args), "package": lambda: do_package(ui, args),
-                "keygen": lambda: do_keygen(ui, args)}
+                "keygen": lambda: do_keygen(ui, args), "protect": lambda: do_protect(ui, args)}
     try:
         handlers[args.cmd]()
     except FriendlyError as error:
