@@ -40,6 +40,7 @@ static bool s_mutex_ready;
 static TX_THREAD s_thread;
 static volatile uint32_t s_publish_drops;
 static volatile bool s_announce_pending;
+static volatile uint32_t s_host_packets;
 volatile uint32_t g_telemetry_heartbeat;
 
 /* ------------------------------------------------------------------ allocator */
@@ -177,6 +178,8 @@ static SedsResult board_endpoint(const SedsPacketView *pkt, void *user)
     default:
         return SEDS_OK;
     }
+    /* A host command made it through the whole receive path (boot_confirm.h). */
+    s_host_packets++;
     if (rc < 0) h7_log("command type %lu rejected (%d)", (unsigned long)pkt->ty, rc);
     return SEDS_OK;
 }
@@ -289,6 +292,11 @@ bool h7_tel_ready(void)
 bool h7_tel_host_connected(void)
 {
     return usb_link_host_connected();
+}
+
+uint32_t h7_tel_host_packets(void)
+{
+    return s_host_packets;
 }
 
 static bool publish(uint32_t type, const void *data, size_t count, size_t elem_size, SedsElemKind kind)

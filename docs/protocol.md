@@ -222,8 +222,13 @@ also checks that header on the first chunk and rejects a mismatch with status
 8.
 
 After reset the bootloader validates the pending slot (CRC32 + SHA-256) and
-boots it. The application confirms itself after 10 s of healthy running (or
-on system op 7). Three unconfirmed boots roll back to the previous slot.
+boots it. The application confirms itself (App/Inc/boot_confirm.h) on the
+first of: system op 7; the ground link being up (a host command reached the
+H7 endpoint, the port is open, the telemetry thread is alive, and at least
+5 s of uptime); or 10 s of healthy running. Until then the image is an
+unconfirmed trial and OTA BEGIN/STATUS report no target slot (`target_slot`
+0xFF; BEGIN answers bad state), because the other slot holds the confirmed
+fallback. Three unconfirmed boots roll back to the previous slot.
 
 A bootloader update is a LaunchCore bundle carrying only a bootloader. It is
 staged in internal flash and applied by the running bootloader on the next

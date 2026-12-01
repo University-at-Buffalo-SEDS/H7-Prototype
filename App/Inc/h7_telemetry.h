@@ -13,6 +13,8 @@
 bool h7_tel_ready(void);
 /* True while a USB host has the CDC port open. */
 bool h7_tel_host_connected(void);
+/* Host commands dispatched to the H7 endpoint since boot (boot_confirm.h). */
+uint32_t h7_tel_host_packets(void);
 
 /* Queue a byte payload / float payload for transmission. Returns false when the
  * router refuses (queue budget), the payload is dropped and counted. */

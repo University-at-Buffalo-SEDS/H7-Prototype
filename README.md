@@ -125,7 +125,8 @@ ui/target/release/h7-ui ota --port ... --bootloader build/Debug/H7-Prototype.boo
 
 - `.h7fw` packages contain both slot images, plus the signed bootloader bundle.
 - The board resets into the new slot and the bootloader validates it.
-- The app confirms itself after 10 s of healthy running. Three unconfirmed boots roll back.
+- The app confirms itself once the ground link is up (a host command arrived, at least 5 s uptime), or
+  after 10 s of healthy running (App/Inc/boot_confirm.h). Three unconfirmed boots roll back.
 
 **Bootloader updates:**
 - The bundle is staged in internal flash and applied by the bootloader from RAM on the next reset.

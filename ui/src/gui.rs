@@ -1120,7 +1120,7 @@ impl App {
         ui.add_space(8.0);
         ui.label(
             "Recovery mode uses the LCRP protocol on USART2 (ST-Link VCP, 115200 8N1) and always installs a slot-A image. \
-             A new image confirms itself after 10 s of healthy running; three unconfirmed boots roll back.",
+             A new image confirms itself once this link is up (5 s minimum) or after 10 s of healthy running; three unconfirmed boots roll back.",
         );
     }
 

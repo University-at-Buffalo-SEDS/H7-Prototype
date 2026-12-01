@@ -4,6 +4,7 @@
 #include "h7_app.h"
 
 #include "board_config.h"
+#include "boot_confirm.h"
 #include "h7_boot_info.h"
 #include "capture.h"
 #include "dac_out.h"
@@ -29,7 +30,6 @@
 #define SERVICE_STACK 4096u
 #define SERVICE_PRIORITY 9u
 #define SERVICE_PERIOD_MS 5u
-#define CONFIRM_AFTER_MS 10000u
 
 extern uint32_t __Vectors[];
 extern size_t ext_heap_used(void);
@@ -228,7 +228,7 @@ void h7_app_system_command(uint8_t op)
     }
 }
 
-static void confirm_boot_once(void)
+static void confirm_boot_once(boot_confirm_reason_t reason)
 {
     if (s_boot_confirmed) return;
     h7_storage_lock();
@@ -239,7 +239,8 @@ static void confirm_boot_once(void)
     if (md.pending_slot == mine || md.confirmed_slot != mine) st = launchcore_confirm_boot();
     h7_storage_unlock();
     s_boot_confirmed = st == LAUNCHCORE_OK;
-    h7_log(s_boot_confirmed ? "boot confirmed (slot %c)" : "boot confirm failed (slot %c)", mine == LAUNCHCORE_SLOT_B ? 'B' : 'A');
+    h7_log(s_boot_confirmed ? "boot confirmed (slot %c, %s)" : "boot confirm failed (slot %c, %s)",
+           mine == LAUNCHCORE_SLOT_B ? 'B' : 'A', boot_confirm_reason_name(reason));
 }
 
 VOID h7_service_thread_entry(ULONG arg)
@@ -247,6 +248,7 @@ VOID h7_service_thread_entry(ULONG arg)
     (void)arg;
     uint32_t next_status = 0, next_states = 0;
     uint32_t last_hb = g_telemetry_heartbeat, last_hb_ms = h7_uptime_ms();
+    uint32_t next_confirm_try = 0;
     bool was_connected = false;
     for (;;) {
         const uint32_t now = h7_uptime_ms();
@@ -272,9 +274,22 @@ VOID h7_service_thread_entry(ULONG arg)
             s_config_now = false;
             publish_config();
         }
-        if (s_confirm_now || (!s_boot_confirmed && now >= CONFIRM_AFTER_MS)) {
+        if (!s_boot_confirmed && (int32_t)(now - next_confirm_try) >= 0) {
+            const boot_confirm_inputs_t in = {
+                .uptime_ms = now,
+                .host_packets = h7_tel_host_packets(),
+                .heartbeat_age_ms = now - last_hb_ms,
+                .host_connected = connected,
+                .requested = s_confirm_now,
+            };
+            const boot_confirm_reason_t reason = boot_confirm_decide(&in);
+            if (reason != BOOT_CONFIRM_WAIT) {
+                s_confirm_now = false;
+                confirm_boot_once(reason);
+                if (!s_boot_confirmed) next_confirm_try = now + BOOT_CONFIRM_RETRY_MS;
+            }
+        } else if (s_boot_confirmed) {
             s_confirm_now = false;
-            confirm_boot_once();
         }
         if (s_recovery_requested && !ota_stream_busy()) {
             h7_log("rebooting into bootloader recovery (USART2)");

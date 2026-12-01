@@ -211,7 +211,7 @@ pub fn verify_after_reboot(outcome: &OtaOutcome, s: &crate::codec::H7Status) -> 
                 format_packed_version(s.app_version)
             );
             if s.active_slot == want_slot && s.app_version == outcome.image_version {
-                Ok(format!("update verified: {running} (confirms itself after 10 s healthy)"))
+                Ok(format!("update verified: {running} (confirms itself once the link is up, 5-10 s)"))
             } else {
                 Err(format!(
                     "{running}; expected slot {} v{} — the new image may have failed validation or rolled back",

@@ -76,7 +76,8 @@ static uint32_t slot_base(launchcore_slot_id_t s)
 
 /* The slot launchcore_update_begin() will write: never the running slot, and
  * none at all while the running image is an unconfirmed trial with a confirmed
- * fallback (h7_app confirms a healthy image after 10 s). The running-slot check
+ * fallback (h7_app confirms a healthy image once the ground link is up, or
+ * after 10 s: boot_confirm.h). The running-slot check
  * uses where the CPU actually executes (VTOR), not only the metadata. */
 static launchcore_slot_id_t safe_target(void)
 {
