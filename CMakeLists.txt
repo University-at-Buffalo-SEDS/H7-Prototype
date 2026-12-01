@@ -41,6 +41,18 @@ if(NOT LAUNCHCORE_APP_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
     message(FATAL_ERROR "LAUNCHCORE_APP_VERSION must look like 1.2.3")
 endif()
 
+option(H7_FLIGHT_BUILD "Flight build: Release only, refuses the in-repo development keys (docs/flight-keys.md)" OFF)
+include(cmake/flight_keys.cmake)
+if(H7_FLIGHT_BUILD)
+    if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
+        message(FATAL_ERROR "H7_FLIGHT_BUILD requires CMAKE_BUILD_TYPE=Release")
+    endif()
+    h7_check_flight_key("${H7_BOOTLOADER_SIGNING_KEY_FILE}" H7_BOOTLOADER_SIGNING_KEY_FILE "${CMAKE_SOURCE_DIR}")
+    if(H7_ENABLE_ENCRYPTION)
+        h7_check_flight_key("${H7_ENCRYPTION_KEY_FILE}" H7_ENCRYPTION_KEY_FILE "${CMAKE_SOURCE_DIR}")
+    endif()
+endif()
+
 include(cmake/board_keys.cmake)
 
 # ------------------------------------------------------------------ application

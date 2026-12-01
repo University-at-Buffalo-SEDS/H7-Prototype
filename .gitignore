@@ -94,3 +94,9 @@ __pycache__/
 # Generated artifacts from the vendored CRC library
 third_party/embedded-crc32fast/target/
 third_party/embedded-crc32fast/Cargo.lock
+
+# Key files: only the two in-repo development keys are tracked. Flight keys
+# live outside the repository (docs/flight-keys.md).
+*.key
+!/config/dev_bootloader_signing.key
+!/config/dev_e2e.key

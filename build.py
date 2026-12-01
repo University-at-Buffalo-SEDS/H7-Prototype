@@ -16,6 +16,9 @@ ST-Link cannot program HyperFlash, so a full flash is two stages:
 Examples
   ./build.py build                          # Debug build, everything
   ./build.py build --release --app-version 1.2.0 --encryption
+  ./build.py build --flight --encryption --signing-key ~/h7-keys/signing.key \
+                   --key-file ~/h7-keys/e2e.key  # docs/flight-keys.md
+  ./build.py keygen --output ~/h7-keys/signing.key
   ./build.py flash                          # build + bootloader + app
   ./build.py flash --stage app --no-build   # re-install only the app
   ./build.py flash --stage bootloader --erase-persist
@@ -45,6 +48,7 @@ REPO_ROOT = Path(__file__).resolve().parent
 TOOLS_DIR = REPO_ROOT / "tools"
 sys.path.insert(0, str(TOOLS_DIR))
 
+import flight_keys  # noqa: E402
 import stlink  # noqa: E402
 import venv_bootstrap  # noqa: E402
 from lc_formats import FormatError, parse_image_header  # noqa: E402
@@ -213,10 +217,11 @@ class BuildOptions:
     generator: str = "Ninja"
     toolchain: Optional[Path] = None
     repo_root: Path = REPO_ROOT
+    flight: bool = False
 
     @property
     def build_dir(self) -> Path:
-        return self.repo_root / "build" / self.build_type
+        return self.repo_root / "build" / ("Flight" if self.flight else self.build_type)
 
     @property
     def toolchain_file(self) -> Path:
@@ -224,7 +229,18 @@ class BuildOptions:
 
 
 def build_type_from_args(args: argparse.Namespace) -> str:
-    return "Release" if getattr(args, "release", False) else "Debug"
+    """CMAKE_BUILD_TYPE: flight builds are Release builds."""
+    return "Release" if getattr(args, "release", False) or getattr(args, "flight", False) else "Debug"
+
+
+def build_dir_name(args: argparse.Namespace) -> str:
+    """build/<name>: Flight builds get their own directory (it holds flight key material)."""
+    return "Flight" if getattr(args, "flight", False) else build_type_from_args(args)
+
+
+def mode_flag(build_dir: Path) -> str:
+    """The build.py flag that selects build_dir, for hints."""
+    return {"Release": " --release", "Flight": " --flight"}.get(build_dir.name, "")
 
 
 def _abs(path: Optional[str]) -> Optional[Path]:
@@ -252,6 +268,7 @@ def options_from_args(args: argparse.Namespace) -> BuildOptions:
         watchdog=not getattr(args, "no_watchdog", False),
         generator=getattr(args, "generator", "Ninja") or "Ninja",
         toolchain=_abs(getattr(args, "toolchain", None)),
+        flight=bool(getattr(args, "flight", False)),
     )
     for label, path in (("--key-file", opts.key_file), ("--signing-key", opts.signing_key)):
         if path is not None and not path.is_file():
@@ -268,6 +285,7 @@ def configure_command(opts: BuildOptions) -> list[str]:
         f"-DH7_ENABLE_ENCRYPTION={'ON' if opts.encryption else 'OFF'}",
         f"-DENABLE_BOARD_WATCHDOG={'ON' if opts.watchdog else 'OFF'}",
         f"-DSEDSNET_GIT_REF={opts.sedsnet_ref}",
+        f"-DH7_FLIGHT_BUILD={'ON' if opts.flight else 'OFF'}",
         # CMake's packaging/signing steps run with the same (venv) interpreter.
         f"-DPython3_EXECUTABLE={sys.executable}",
     ]
@@ -313,6 +331,72 @@ def cache_value(build_dir: Path, key: str) -> Optional[str]:
     return None
 
 
+def check_flight_options(ui: UI, opts: BuildOptions) -> list:
+    """Flight builds: refuse dev keys, keys inside the repo, loose permissions (docs/flight-keys.md)."""
+    if not opts.flight:
+        return []
+    if opts.watchdog is False:
+        raise FriendlyError("--no-watchdog is a diagnostic option; a flight build keeps IWDG1 on.")
+    try:
+        keys = flight_keys.check_flight_keys(opts.signing_key, opts.key_file, opts.encryption, opts.repo_root)
+    except flight_keys.KeyPolicyError as error:
+        raise FriendlyError(str(error))
+    for key in keys:
+        ui.say("ok", f"Flight {key.label}: {key.path} (fingerprint {key.short})")
+    if not opts.encryption:
+        ui.say("warn", "Flight build without --encryption: the SEDSnet link is not end-to-end encrypted.")
+    return keys
+
+
+def make_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        path.chmod(0o700)
+
+
+def flight_post_checks(ui: UI, opts: BuildOptions, keys: list, runner=None) -> None:
+    """After a flight build: the cache uses the checked keys, no artifact carries a
+    development key, and the bootloader bundle verifies with the flight signing key."""
+    runner = runner or subprocess.run
+    build_dir = opts.build_dir
+    expected = {"H7_FLIGHT_BUILD": "ON", "CMAKE_BUILD_TYPE": "Release"}
+    for key in keys:
+        name = "H7_BOOTLOADER_SIGNING_KEY_FILE" if key.label.startswith("bootloader") else "H7_ENCRYPTION_KEY_FILE"
+        expected[name] = str(key.path)
+    for name, value in expected.items():
+        actual = cache_value(build_dir, name)
+        same = actual is not None and (actual == value or (value.startswith("/") and
+                                                           Path(actual).resolve() == Path(value)))
+        if not same:
+            raise FriendlyError(f"Flight build check: {name} in {build_dir / 'CMakeCache.txt'} is {actual!r}, "
+                                f"expected {value!r}. Delete {build_dir} and rebuild.")
+    dev_keys = {}
+    for name in flight_keys.DEV_KEY_NAMES:
+        path = opts.repo_root / "config" / name
+        if path.is_file():
+            dev_keys[name] = flight_keys.key_bytes(path)
+    blobs = {name: (build_dir / name).read_bytes()
+             for name in (BOOTLOADER_BIN, SLOT_A_IMAGE, SLOT_B_IMAGE, BOOTLOADER_BUNDLE)
+             if (build_dir / name).is_file()}
+    if len(blobs) != 4:
+        raise FriendlyError(f"Flight build check: missing artifacts in {build_dir}")
+    hits = flight_keys.scan_for_keys(blobs, dev_keys)
+    if hits:
+        raise FriendlyError("Flight build check: development key bytes found in " + ", ".join(hits))
+    signing = next(key for key in keys if key.label.startswith("bootloader"))
+    verify = [sys.executable, str(launchcore_dir(build_dir) / "tools" / "sign_bootloader.py"), "verify",
+              "--key-file", str(signing.path), "--bundle", str(build_dir / BOOTLOADER_BUNDLE)]
+    result = runner(verify, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise FriendlyError("Flight build check: the bootloader bundle does not verify with the flight "
+                            "signing key.\n" + ((result.stdout or "") + (result.stderr or "")).strip())
+    make_private_dir(build_dir)
+    ui.say("ok", "Flight checks passed: flight keys in the cache, no development key in any artifact, "
+                 "bundle signature verified with the flight signing key.")
+    ui.say("warn", f"{build_dir} holds the flight keys (generated sources and binaries): keep it private "
+                   "and remove it with ./build.py clean --flight when done.")
+
+
 def do_build(ui: UI, opts: BuildOptions) -> Path:
     for tool in ("cmake", "ninja" if opts.generator == "Ninja" else None):
         if tool and which(tool) is None:
@@ -320,18 +404,24 @@ def do_build(ui: UI, opts: BuildOptions) -> Path:
     if not opts.toolchain_file.is_file():
         raise FriendlyError(f"Toolchain file not found: {opts.toolchain_file}\n"
                             "Pass --toolchain <file> to override.")
+    keys = check_flight_options(ui, opts)
     ensure_toolchain_on_path(ui)
-    opts.build_dir.mkdir(parents=True, exist_ok=True)
+    if opts.flight:
+        make_private_dir(opts.build_dir)
+    else:
+        opts.build_dir.mkdir(parents=True, exist_ok=True)
     run(ui, configure_command(opts), cwd=opts.repo_root, what="CMake configure")
     run(ui, build_command(opts), cwd=opts.repo_root, what="Build")
     summarize_build(ui, opts.build_dir)
+    if opts.flight:
+        flight_post_checks(ui, opts, keys)
     return opts.build_dir
 
 
 def summarize_build(ui: UI, build_dir: Path) -> None:
     settings = [(key, cache_value(build_dir, key)) for key in (
         "LAUNCHCORE_APP_VERSION", "H7_BOOTLOADER_VERSION", "H7_ENABLE_ENCRYPTION",
-        "ENABLE_BOARD_WATCHDOG", "SEDSNET_GIT_REF")]
+        "ENABLE_BOARD_WATCHDOG", "SEDSNET_GIT_REF", "H7_FLIGHT_BUILD")]
     shown = ", ".join(f"{k}={v}" for k, v in settings if v is not None)
     if shown:
         ui.say("info", f"Configuration: {shown}")
@@ -449,8 +539,7 @@ def launchcore_recover_script(build_dir: Path) -> Path:
     if not script.is_file():
         raise FriendlyError(
             f"LaunchCore's recovery client {script} is missing: the {build_dir.name} build directory "
-            "has not been configured. Run ./build.py build"
-            + (" --release" if build_dir.name == "Release" else "") + " first.")
+            "has not been configured. Run ./build.py build" + mode_flag(build_dir) + " first.")
     return script
 
 
@@ -528,8 +617,7 @@ def do_flash(ui: UI, args: argparse.Namespace) -> None:
         flash_bootloader(ui, build_dir, layout, cli, args.stm32prog_connect, erase_persist)
         if stage == "bootloader":
             ui.say("step", "The bootloader is waiting in recovery (metadata erased). Install the app "
-                           "with: ./build.py flash --stage app --no-build"
-                           + (" --release" if opts.build_type == "Release" else ""))
+                           "with: ./build.py flash --stage app --no-build" + mode_flag(build_dir))
             return
         time.sleep(0.5)  # let the bootloader start its recovery loop
     if stage in ("all", "app"):
@@ -574,11 +662,10 @@ def ensure_ui_binary(ui: UI) -> Path:
 
 
 def do_ota(ui: UI, args: argparse.Namespace) -> None:
-    package = Path(args.file).expanduser().resolve() if args.file else \
-        REPO_ROOT / "build" / build_type_from_args(args) / PACKAGE
+    build_dir = REPO_ROOT / "build" / build_dir_name(args)
+    package = Path(args.file).expanduser().resolve() if args.file else build_dir / PACKAGE
     if not package.is_file():
-        raise FriendlyError(f"{package} not found. Run ./build.py build"
-                            f"{' --release' if args.release else ''} or pass a file.")
+        raise FriendlyError(f"{package} not found. Run ./build.py build{mode_flag(build_dir)} or pass a file.")
     key_file = _abs(args.key_file)
     if key_file is not None and not key_file.is_file():
         raise FriendlyError(f"--key-file {key_file} does not exist")
@@ -599,7 +686,7 @@ def package_command(build_dir: Path, app_version: str, bootloader_version: int,
 
 
 def do_package(ui: UI, args: argparse.Namespace) -> None:
-    build_dir = REPO_ROOT / "build" / build_type_from_args(args)
+    build_dir = REPO_ROOT / "build" / build_dir_name(args)
     slot_a = require_artifact(build_dir, SLOT_A_IMAGE)
     require_artifact(build_dir, SLOT_B_IMAGE)
     try:
@@ -643,7 +730,7 @@ def do_clean(ui: UI, args: argparse.Namespace) -> None:
         else:
             ui.say("info", "No .venv to remove")
         return
-    build_type = "Release" if args.release else ("Debug" if args.debug else None)
+    build_type = build_dir_name(args) if (args.release or args.debug or getattr(args, "flight", False)) else None
     target = clean_target(REPO_ROOT, build_type)
     if not target.exists():
         ui.say("info", "Already clean")
@@ -651,6 +738,15 @@ def do_clean(ui: UI, args: argparse.Namespace) -> None:
     size = sum(f.stat().st_size for f in target.rglob("*") if f.is_file() and not f.is_symlink())
     shutil.rmtree(target)
     ui.say("ok", f"Removed {target} ({size / 1048576:.1f} MiB)")
+
+
+def do_keygen(ui: UI, args: argparse.Namespace) -> None:
+    try:
+        key = flight_keys.generate_key_file(Path(args.output), REPO_ROOT)
+    except flight_keys.KeyPolicyError as error:
+        raise FriendlyError(str(error))
+    ui.say("ok", f"Wrote a new 32-byte key to {key.path} (mode 600, fingerprint {key.short}).")
+    ui.say("info", "Back it up offline and record the fingerprint (docs/flight-keys.md).")
 
 
 def test_command() -> list[str]:
@@ -672,18 +768,23 @@ def add_mode(sp: argparse.ArgumentParser) -> None:
     mode = sp.add_mutually_exclusive_group()
     mode.add_argument("--debug", action="store_true", help="Debug build in build/Debug (default).")
     mode.add_argument("--release", action="store_true", help="Release build in build/Release.")
+    mode.add_argument("--flight", action="store_true",
+                      help="Flight build in build/Flight: Release, keys outside the repository, development "
+                           "keys refused (docs/flight-keys.md).")
 
 
 def add_build_options(sp: argparse.ArgumentParser) -> None:
     add_mode(sp)
     sp.add_argument("--encryption", action="store_true",
                     help="Enable end-to-end encryption (H7_ENABLE_ENCRYPTION=ON).")
-    sp.add_argument("--key-file", help="Encryption key file (default config/dev_e2e.key).")
+    sp.add_argument("--key-file", help="Encryption key file (default config/dev_e2e.key; "
+                                       "required outside the repo with --flight --encryption).")
     sp.add_argument("--app-version", help="Application version M.m.p (default 1.0.0).")
     sp.add_argument("--bootloader-version", type=int,
                     help="Bootloader version, integer >= 2 (default 2).")
-    sp.add_argument("--signing-key", help="Bootloader HMAC signing key "
-                                          "(default config/dev_bootloader_signing.key).")
+    sp.add_argument("--signing-key", help="Bootloader HMAC signing key (default "
+                                          "config/dev_bootloader_signing.key; required outside the repo "
+                                          "with --flight).")
     sp.add_argument("--sedsnet-ref", choices=["main", "dev"], default="main",
                     help="SEDSnet branch (default main).")
     sp.add_argument("--no-watchdog", action="store_true",
@@ -735,6 +836,8 @@ def make_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("clean", help="Remove build/ (or only build/Debug|Release).")
     add_mode(c)
     c.add_argument("--venv", action="store_true", help="Remove the project .venv instead of build output.")
+    k = sub.add_parser("keygen", help="Create a random flight key file outside the repository (mode 600).")
+    k.add_argument("--output", required=True, help="New key file (must not exist; outside the repository).")
     sub.add_parser("test", help="Run the Python unit tests.")
     pk = sub.add_parser("package", help=f"Re-run mkpackage to rebuild {PACKAGE}.")
     add_mode(pk)
@@ -747,7 +850,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     ui = UI(args.emoji)
     handlers = {"build": lambda: do_build(ui, options_from_args(args)), "flash": lambda: do_flash(ui, args),
                 "ota": lambda: do_ota(ui, args), "clean": lambda: do_clean(ui, args),
-                "test": lambda: do_test(ui, args), "package": lambda: do_package(ui, args)}
+                "test": lambda: do_test(ui, args), "package": lambda: do_package(ui, args),
+                "keygen": lambda: do_keygen(ui, args)}
     try:
         handlers[args.cmd]()
     except FriendlyError as error:
