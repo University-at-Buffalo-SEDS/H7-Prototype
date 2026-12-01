@@ -18,18 +18,21 @@ pub fn bytes(n: u64) -> String {
     }
 }
 
-/// RCC_RSR reset-cause bits of the STM32H7.
+/// RCC_RSR reset-cause bits of the STM32H72x/73x (RM0468; CMSIS RCC_RSR_*RSTF_Pos).
+/// The flags are sticky until RMVF, which nothing clears, so they accumulate
+/// since the last power-on.
 pub fn reset_reason(rsr: u32) -> String {
-    const BITS: [(u32, &str); 9] = [
+    const BITS: [(u32, &str); 10] = [
         (1 << 30, "LPWR"),
-        (1 << 29, "WWDG"),
-        (1 << 28, "IWDG"),
-        (1 << 26, "SFT"),
+        (1 << 28, "WWDG1"),
+        (1 << 26, "IWDG1"),
+        (1 << 24, "SFT"),
         (1 << 23, "POR"),
         (1 << 22, "PIN"),
         (1 << 21, "BOR"),
-        (1 << 19, "D2"),
-        (1 << 17, "D1"),
+        (1 << 20, "D2"),
+        (1 << 19, "D1"),
+        (1 << 17, "CPU"),
     ];
     let names: Vec<_> = BITS.iter().filter(|(b, _)| rsr & b != 0).map(|(_, n)| *n).collect();
     if names.is_empty() { format!("0x{rsr:08x}") } else { format!("0x{rsr:08x} ({})", names.join("|")) }
@@ -145,5 +148,20 @@ pub fn packet_line(p: &BoardPacket) -> String {
         ),
         BoardPacket::Other { type_name, len } => format!("{type_name} ({len} bytes)"),
         BoardPacket::DecodeError { type_name, error } => format!("{type_name} DECODE ERROR: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod reset_reason_tests {
+    use super::reset_reason;
+
+    #[test]
+    fn rcc_rsr_bits_match_the_reference_manual() {
+        assert_eq!(reset_reason(1 << 26), "0x04000000 (IWDG1)");
+        assert_eq!(reset_reason(1 << 24), "0x01000000 (SFT)");
+        assert_eq!(reset_reason(1 << 28), "0x10000000 (WWDG1)");
+        // Power-on: POR + PIN + BOR + D1 + D2 + CPU.
+        assert_eq!(reset_reason(0x00FA_0000), "0x00fa0000 (POR|PIN|BOR|D2|D1|CPU)");
+        assert_eq!(reset_reason(0), "0x00000000");
     }
 }
