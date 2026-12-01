@@ -7,7 +7,7 @@ import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from test_tools_support import LAUNCHCORE, SLOT_A, SLOT_B, make_bundle, make_image
+from test_tools_support import LAUNCHCORE, SLOT_A, SLOT_B, TestSigner, make_bundle, make_image, sign_files
 
 import lc_formats
 import mkpackage
@@ -48,6 +48,7 @@ class PackageTests(unittest.TestCase):
             "format": 1, "board": "H7-Prototype", "app_version": "1.2.3", "bootloader_version": 2,
             "images": {"A": "slotA.launchcore.img", "B": "slotB.launchcore.img"},
             "slot_base": {"A": "0x90040000", "B": "0x91040000"},
+            "signed": False,
             "bootloader_bundle": "bootloader.lcbundle",
             "sha256": {
                 "slotA.launchcore.img": hashlib.sha256(self.a.read_bytes()).hexdigest(),
@@ -92,6 +93,21 @@ class PackageTests(unittest.TestCase):
         with self.assertRaisesRegex(mkpackage.PackageError, "bundle version"):
             mkpackage.make_package(self.a, self.b, self.out, "1.2.3", 3, self.bundle)
 
+    def test_signed_package(self):
+        sign_files(TestSigner(), images=(self.a, self.b), bundles=(self.bundle,))
+        code, err = self.run_main("--bootloader-bundle", str(self.bundle))
+        self.assertEqual(code, 0, err)
+        with zipfile.ZipFile(self.out) as archive:
+            self.assertTrue(json.loads(archive.read("manifest.json"))["signed"])
+
+    def test_mixed_signing_state_rejected(self):
+        """A signing bootloader would refuse the unsigned part; a bench board gains nothing."""
+        sign_files(TestSigner(), images=(self.a, self.b))
+        code, err = self.run_main("--bootloader-bundle", str(self.bundle))
+        self.assertEqual(code, 1)
+        self.assertIn("mixed signing state", err)
+        self.assertFalse(self.out.exists())
+
     def test_slot_bases_from_board_config(self):
         self.assertEqual(mkpackage.slot_bases(), {"A": 0x90040000, "B": 0x91040000})
         self.assertEqual(mkpackage.slot_bases(self.dir / "missing.h"), mkpackage.DEFAULT_SLOT_BASE)
@@ -132,7 +148,19 @@ class FormatTests(unittest.TestCase):
         data = make_bundle(self.dir, boot, 7).read_bytes()
         header = lc_formats.parse_bundle_header(data)
         self.assertEqual((header["bootloader_version"], header["bootloader_size"],
-                          header["bootloader_signature_size"], header["app_size"]), (7, 1024, 32, 0))
+                          header["bootloader_signature_size"], header["app_size"]), (7, 1024, 0, 0))
+        signed = self.dir / "signed.lcbundle"
+        signed.write_bytes(data)
+        sign_files(TestSigner(), bundles=(signed,))
+        self.assertEqual(lc_formats.parse_bundle_header(signed.read_bytes())["bootloader_signature_size"], 64)
+        # A LaunchCore 2.x HMAC bundle (32-byte signature) is refused.
+        import struct
+        import zlib
+        old = bytearray(data)
+        struct.pack_into("<I", old, 124, 32)
+        struct.pack_into("<I", old, 168, zlib.crc32(bytes(old[:168])) & 0xFFFFFFFF)
+        with self.assertRaisesRegex(lc_formats.FormatError, "signature size 32"):
+            lc_formats.parse_bundle_header(bytes(old))
         bad = bytearray(data)
         bad[20] ^= 1
         with self.assertRaisesRegex(lc_formats.FormatError, "CRC"):

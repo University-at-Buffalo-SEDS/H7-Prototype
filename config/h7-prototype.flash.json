@@ -1,0 +1,7 @@
+{
+  "_comment": "Base board profile for LaunchCore's tools/launchcore_flash.py. build.py flash adds the bootloader/app paths, sectors, slot A base, SWD connect string and the public keys of the build (build/<config>/h7-prototype.flash.json). Option-byte protection stays with ./build.py protect (docs/flash-protection.md).",
+  "name": "h7-prototype",
+  "programmer": {"tool": "stm32cubeprogrammer"},
+  "recovery": {"baud": 115200, "wait": 30},
+  "provision": {"entries": []}
+}

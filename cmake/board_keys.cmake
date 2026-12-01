@@ -1,6 +1,6 @@
-# Turns the SEDSnet E2E key file into a C header in the build tree.
-# The dev keys in config/ are for bench testing only; supply your own with
-# -DH7_BOOTLOADER_SIGNING_KEY_FILE=... / -DH7_ENCRYPTION_KEY_FILE=...
+# Development SEDSnet E2E key, compiled in only as a fallback for boards
+# without a provisioned key (H7_E2E_DEV_FALLBACK: encrypted non-flight builds;
+# App/Src/h7_e2e.c). Flight images carry no key at all.
 set(H7_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${H7_GENERATED_DIR}")
 
@@ -28,7 +28,9 @@ function(h7_key_header key_file symbol header)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${key_file}")
 endfunction()
 
-h7_key_header("${H7_ENCRYPTION_KEY_FILE}" g_h7_e2e_key h7_e2e_key.h)
-# The bootloader signing key is compiled in by LaunchCore's
-# launchcore_add_bootloader_signing_key() (cmake/launchcore_h7.cmake), which
-# also warns while it is the in-repo dev key.
+if(H7_E2E_DEV_FALLBACK)
+    # file(CONFIGURE) rewrites only on change, so reconfigures do not relink.
+    h7_key_header("${H7_ENCRYPTION_KEY_FILE}" g_h7_e2e_key h7_e2e_key.h)
+else()
+    file(REMOVE "${H7_GENERATED_DIR}/h7_e2e_key.h")
+endif()

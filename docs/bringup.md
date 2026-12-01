@@ -106,10 +106,13 @@ recovery and keeps running. Its variables can be read live.
 The LCRP listener can also be checked without a debugger:
 
 ```sh
-python3 build/Debug/_deps/sedslaunchcore-src/tools/launchcore_recover.py /dev/ttyACM0 --info
+.venv/bin/python build/Debug/_deps/sedslaunchcore-src/tools/launchcore_recover.py /dev/ttyACM0 --caps
 ```
 
-Expected: `bootloader recovery ready: expected_offset=0 slot_a_size=0x1000000`.
+Expected (Debug, no-sign bench bootloader): `LCRP revision 2, bootloader
+version 3, signing off (keys none), slot A 0x90040000, write align 16,
+provisioning up to 1024 bytes, device UID <24 hex digits, zero padded>`. A
+Release or flight bootloader reports `signing on` and the team key's id.
 
 **Stop and report if:**
 
@@ -117,7 +120,7 @@ Expected: `bootloader recovery ready: expected_offset=0 slot_a_size=0x1000000`.
 - `SystemCoreClock` is not 520 MHz;
 - PWR_CR3 shows LDO mode;
 - `g_hb_flash.probed` or `g_hb_ram.ok` is not 1;
-- `--info` gets no answer;
+- `--caps` gets no answer;
 - the supply current is above about 250 mA.
 
 ## 2. (e) LCRP recovery installs slot A
@@ -126,23 +129,26 @@ Expected: `bootloader recovery ready: expected_offset=0 slot_a_size=0x1000000`.
 ./build.py flash --stage app --no-build
 ```
 
-build.py checks the image header (slot base 0x90040000, size within slot A).
-It then runs LaunchCore's recovery client:
-
-```
-launchcore_recover.py /dev/ttyACM0 build/Debug/H7-Prototype.slotA.launchcore.img \
-    --slot-base 0x90040000 --baud 115200 --wait-for-bootloader 30 \
-    --reset-command "CLI -c port=SWD -rst"
-```
+build.py writes the board profile `build/Debug/h7-prototype.flash.json` and
+runs LaunchCore's flash tool with `--stage app,verify`. Add `--dry-run` to see
+every step first. LaunchCore reads CAPS, then checks the image's signing
+state against the bootloader before it sends anything. It refuses an image
+linked for the wrong slot.
 
 Expected output:
 
-- `image H7-Prototype.slotA.launchcore.img: <n> bytes, version 1.0.0, slot base 0x90040000`
-- `resetting target: …`
-- `uploading <n> bytes...` and a progress bar at about 11 KiB/s. The Debug
-  image (about 900 KB) takes roughly 80 s. The bar pauses for about a second
-  at every 256 KiB boundary: the lazy erase of the next sector.
-- `image validated (CRC32 + SHA-256); board is rebooting into slot A`
+- `LCRP revision 2, bootloader version 3, signing off …` (the CAPS line);
+- `stage 2: H7-Prototype.slotA.launchcore.img v1.0.0, <n> bytes, UNSIGNED …`
+  and a warning that a no-sign bench bootloader checks no signatures;
+- a progress bar at about 11 KiB/s. The Debug image (about 900 KB) takes
+  roughly 80 s. The bar pauses for about a second at every 256 KiB boundary:
+  the lazy erase of the next sector;
+- `application installed and validated by the bootloader`, then
+  `board reset into the application`.
+
+With `--provision-e2e <secret>` the tool also stores a provisioning record
+(the vehicle's SEDSnet E2E key) and checks its digest before the reset; see
+[flight-keys.md](flight-keys.md).
 - `[OK] Application installed in slot A; the board is booting it.`
 
 The board then boots the app: the LEDs go off and USB enumerates as "H7
@@ -172,7 +178,7 @@ before it jumps. The app reads it once (`App/Src/h7_boot_info.c`).
 
 | Check | How | Expected | If it fails, look at |
 |---|---|---|---|
-| Block valid | `CLI -c port=SWD mode=HOTPLUG -r32 0x20000000 0x60 > bi.txt`, then `./build.py decode bootinfo bi.txt` | `magic_ok True`, `crc_ok True`, `version 1.0`, `bootloader_version 2` | A debugger that loaded the app directly, without the bootloader, leaves no block. The app then runs without HyperRAM (32 KiB fallback heap) and without the XIP writer. |
+| Block valid | `CLI -c port=SWD mode=HOTPLUG -r32 0x20000000 0x60 > bi.txt`, then `./build.py decode bootinfo bi.txt` | `magic_ok True`, `crc_ok True`, `version 1.0`, `bootloader_version 3` | A debugger that loaded the app directly, without the bootloader, leaves no block. The app then runs without HyperRAM (32 KiB fallback heap) and without the XIP writer. |
 | `h7_boot_info_valid()` | Same block. In GDB (watchdog frozen): `p h7_boot_info_valid()` | `true` | `launchcore_boot_info_read()` status: magic, CRC or version |
 | `h7_boot_hyperram_ok()` | `hyperram_ok True`; `h7-ui status --port /dev/ttyACM1`: Flags include `HyperRAM OK` | `true` | Step 1 HyperRAM row. `h7-ui status` "HyperRAM heap free" is near 0 when it failed. |
 | `h7_boot_hyperflash_ok()` | `hyperflash_ok True`; Flags include `HyperFlash OK`; `s_hyperflash_ok` = 1 | `true` | Step 1 HyperFlash row. `board_tag_ok` must be `True` (tag "H7HB"), or `hb_flash_adopt` has no probe results. |
@@ -188,7 +194,7 @@ before it jumps. The app reads it once (`App/Src/h7_boot_info.c`).
 1. Read the active vector table: `CLI -c port=SWD mode=HOTPLUG -r32 0xE000ED08 4`
    (SCB_VTOR). Expect `90040400`.
 2. Run `h7-ui status --port /dev/ttyACM1`. Expect `Active slot A`,
-   `App version 1.0.0`, `Bootloader 2`, and Flags without
+   `App version 1.0.0`, `Bootloader 3`, and Flags without
    `boot pending confirm`.
 3. Build a new version and send it:
 
@@ -361,48 +367,55 @@ or a bad image, leaves no bootloader, and only SWD can recover the board.
 **Back up first** (read only):
 
 ```sh
-CLI -c port=SWD mode=HOTPLUG -u 0x08000000 0x20000 bl-v2-backup.bin
+CLI -c port=SWD mode=HOTPLUG -u 0x08000000 0x20000 bl-v3-backup.bin
 CLI -c port=SWD mode=HOTPLUG -u 0x08060000 0x40000 persist-backup.bin
 ```
 
+Run this step on a **signing** bootloader, so the signature check is part of
+the test: `./build.py flash --release` (Release builds sign with the team key
+and ask for its passphrase once). `--caps` must say `signing on`.
+
 **Negative tests first.** Neither one erases sector 0.
 
-1. *Wrong key.* Make a throwaway key and build a version 3 bootloader with it:
+1. *Wrong key.* Make a throwaway key file and build a version 4 bundle with it:
 
    ```sh
-   ./build.py keygen --output /tmp/h7-wrong/signing.key
-   ./build.py build --bootloader-version 3 --signing-key /tmp/h7-wrong/signing.key
-   ./build.py ota --port /dev/ttyACM1 --bootloader
+   mkdir -p /tmp/h7-wrong
+   .venv/bin/python build/Release/_deps/sedslaunchcore-src/tools/launchcore_keys.py new --key-file /tmp/h7-wrong/wrong.lckey
+   ./build.py build --release --bootloader-version 4 --signing-key /tmp/h7-wrong/wrong.lckey --public-key /tmp/h7-wrong/wrong.pub
+   ./build.py ota --release --port /dev/ttyACM1 --bootloader
    ```
 
-   After the reset, the running bootloader checks the HMAC with *its own* key.
-   Expect: the board boots the app, and `h7-ui status` still says
-   `Bootloader 2`. The metadata records a failed bootloader update with the
-   signature reason.
-2. *Same version.* Run `./build.py build` (bootloader version 2, the dev key),
-   then `./build.py ota --port /dev/ttyACM1 --bootloader`. Expect it to be
-   refused, or ignored at the reset; the board stays at `Bootloader 2`.
+   The running bootloader checks the bundle's Ed25519 signature against *its
+   own* key table (the team key) before it erases anything. Expect: the board
+   boots the app, and `h7-ui status` still says `Bootloader 3`. The metadata
+   records a failed bootloader update with the signature reason.
+2. *Same version.* Run `./build.py build --release` (bootloader version 3,
+   the team key), then `./build.py ota --release --port /dev/ttyACM1
+   --bootloader`. Expect it to be refused, or ignored at the reset; the board
+   stays at `Bootloader 3`.
 
 **The update.**
 
 ```sh
-./build.py build --bootloader-version 3
-./build.py ota --port /dev/ttyACM1 --bootloader
+./build.py build --release --bootloader-version 4
+./build.py ota --release --port /dev/ttyACM1 --bootloader
 ```
 
-The build prints `sign_bootloader: …: 32016 bytes signed`, or the current
-size. The bundle is version 3, signed with the dev key.
+The build ends with `sign_release: signed the bootloader in
+H7-Prototype.bootloader.lcbundle (key id 0x…)`. The bundle is version 4,
+signed with the team key.
 
 Expected: the OTA finishes, and the board resets twice in quick succession:
 once to apply the update, once into the new bootloader. The app comes back.
-`h7-ui status` shows `Bootloader 3`, and the boot-info decode shows
-`bootloader_version 3`.
+`h7-ui status` shows `Bootloader 4`, and the boot-info decode shows
+`bootloader_version 4`.
 
 Verify the flash contents:
 
 ```sh
-CLI -c port=SWD mode=HOTPLUG -u 0x08000000 <size of build/Debug/H7-PrototypeBootloader.bin> bl-readback.bin
-cmp bl-readback.bin build/Debug/H7-PrototypeBootloader.bin
+CLI -c port=SWD mode=HOTPLUG -u 0x08000000 <size of build/Release/H7-PrototypeBootloader.bin> bl-readback.bin
+cmp bl-readback.bin build/Release/H7-PrototypeBootloader.bin
 ```
 
 **Stop and report if:**
@@ -435,7 +448,7 @@ or garbage.
    ```
 
    Or put back the exact previous bootloader with
-   `CLI -c port=SWD mode=UR -w bl-v2-backup.bin 0x08000000 -v -rst`, then
+   `CLI -c port=SWD mode=UR -w bl-v3-backup.bin 0x08000000 -v -rst`, then
    `./build.py flash --stage app --no-build`.
 
 4. If SWD will not connect at all: power-cycle while holding NRST low, then
@@ -457,5 +470,5 @@ goes into recovery, and LCRP reinstalls slot A.
 - **Protection.** After everything above passes, see
   [flash-protection.md](flash-protection.md) for the option-byte plan
   (`./build.py protect` prints it as a dry run) and the decisions for Rylan.
-  Flight images use keys outside the repository: see
-  [flight-keys.md](flight-keys.md).
+  Flight images are signed with the team key and carry no E2E key; the key is
+  provisioned at flash time: see [flight-keys.md](flight-keys.md).

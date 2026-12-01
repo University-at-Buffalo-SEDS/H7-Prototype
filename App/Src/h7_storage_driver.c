@@ -2,7 +2,8 @@
  * Application LaunchCore storage: the same memory map as the bootloader
  * (Bootloader/board_config.h), composed by LaunchCore's routing driver.
  *
- *   internal flash  metadata x2, persistent store, bootloader staging
+ *   internal flash  metadata x2, persistent store, bootloader staging,
+ *                   provisioning record (read only here)
  *                   launchcore_stm32h7_flash_storage_driver (a different
  *                   device from the one we execute from: plain code is fine)
  *   HyperFlash      slot A/B, written while executing in place from the other
@@ -50,6 +51,10 @@ static const launchcore_storage_layout_t layout = {
     .slot_erase_size = BOARD_HYPERFLASH_SECTOR_BYTES,
     .slot_b_is_delta = false,
     .supports_xip = true,
+    /* Readable (launchcore_provision_get); never in internal_writable below:
+     * only the bootloader stores provisioning records. */
+    .provision_base = BOARD_PROVISION_BASE,
+    .provision_size = BOARD_PROVISION_SIZE,
 };
 
 /* ------------------------------------------------------------------ HyperFlash (XIP writer) */

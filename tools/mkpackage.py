@@ -2,10 +2,10 @@
 """Build the H7 Prototype firmware package (.h7fw).
 
 A .h7fw is a ZIP archive holding both slot-linked application images, the
-optional signed bootloader bundle and manifest.json:
+optional bootloader bundle (all signed, or all unsigned for no-sign bench boards) and manifest.json:
 
     {"format": 1, "board": "H7-Prototype", "app_version": "1.2.3",
-     "bootloader_version": 2,
+     "bootloader_version": 3, "signed": true,
      "images": {"A": "slotA.launchcore.img", "B": "slotB.launchcore.img"},
      "slot_base": {"A": "0x90040000", "B": "0x91040000"},
      "bootloader_bundle": "bootloader.lcbundle",          (only when given)
@@ -65,7 +65,8 @@ def parse_version(text: str) -> tuple[int, int, int]:
     return tuple(int(part) for part in match.groups())
 
 
-def check_image(data: bytes, slot: str, base: int, version: tuple[int, int, int]) -> None:
+def check_image(data: bytes, slot: str, base: int, version: tuple[int, int, int]) -> bool:
+    """Validates a slot image; returns whether it is signed."""
     try:
         header = parse_image_header(data)
     except FormatError as error:
@@ -77,24 +78,27 @@ def check_image(data: bytes, slot: str, base: int, version: tuple[int, int, int]
     if actual != version:
         raise PackageError(f"slot {slot} image header version {'.'.join(map(str, actual))} != "
                            f"--app-version {'.'.join(map(str, version))}")
+    return header.signed
 
 
-def check_bundle(data: bytes, bootloader_version: int) -> None:
+def check_bundle(data: bytes, bootloader_version: int) -> bool:
+    """Validates a bootloader-only bundle; returns whether it is signed."""
     try:
         header = parse_bundle_header(data)
     except FormatError as error:
         raise PackageError(f"bootloader bundle: {error}") from error
-    if header["bootloader_size"] == 0 or header["bootloader_signature_size"] == 0:
-        raise PackageError("bootloader bundle carries no signed bootloader")
+    if header["bootloader_size"] == 0:
+        raise PackageError("bootloader bundle carries no bootloader")
     if header["app_size"]:
         raise PackageError("bootloader bundle must not carry an application")
     if header["bootloader_version"] != bootloader_version:
         raise PackageError(f"bootloader bundle version {header['bootloader_version']} != "
                            f"--bootloader-version {bootloader_version}")
+    return header["bootloader_signature_size"] != 0
 
 
 def build_manifest(app_version: str, bootloader_version: int, bases: dict[str, int],
-                   members: dict[str, bytes], with_bundle: bool) -> dict:
+                   members: dict[str, bytes], with_bundle: bool, signed: bool = False) -> dict:
     manifest = {
         "format": FORMAT,
         "board": BOARD,
@@ -102,6 +106,8 @@ def build_manifest(app_version: str, bootloader_version: int, bases: dict[str, i
         "bootloader_version": bootloader_version,
         "images": {"A": MEMBER_A, "B": MEMBER_B},
         "slot_base": {"A": f"0x{bases['A']:08X}", "B": f"0x{bases['B']:08X}"},
+        # Ed25519-signed (signing bootloaders) or unsigned (no-sign bench only).
+        "signed": signed,
     }
     if with_bundle:
         manifest["bootloader_bundle"] = MEMBER_BUNDLE
@@ -117,12 +123,16 @@ def make_package(slot_a: Path, slot_b: Path, output: Path, app_version: str,
     if bootloader_version < 0:
         raise PackageError("bootloader version must be non-negative")
     members = {MEMBER_A: slot_a.read_bytes(), MEMBER_B: slot_b.read_bytes()}
-    check_image(members[MEMBER_A], "A", bases["A"], version)
-    check_image(members[MEMBER_B], "B", bases["B"], version)
+    states = {"slot A image": check_image(members[MEMBER_A], "A", bases["A"], version),
+              "slot B image": check_image(members[MEMBER_B], "B", bases["B"], version)}
     if bundle is not None:
         members[MEMBER_BUNDLE] = bundle.read_bytes()
-        check_bundle(members[MEMBER_BUNDLE], bootloader_version)
-    manifest = build_manifest(app_version, bootloader_version, bases, members, bundle is not None)
+        states["bootloader bundle"] = check_bundle(members[MEMBER_BUNDLE], bootloader_version)
+    if len(set(states.values())) != 1:
+        raise PackageError("mixed signing state: " + ", ".join(
+            f"{name} {'signed' if value else 'unsigned'}" for name, value in states.items()))
+    signed = next(iter(states.values()))
+    manifest = build_manifest(app_version, bootloader_version, bases, members, bundle is not None, signed)
     output.parent.mkdir(parents=True, exist_ok=True)
     tmp = output.with_name(output.name + ".tmp")
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -156,7 +166,8 @@ def main(argv=None) -> int:
         print(f"mkpackage: {error}", file=sys.stderr)
         return 1
     print(f"mkpackage: {args.output.name}: app {manifest['app_version']}, bootloader "
-          f"v{manifest['bootloader_version']}, members {', '.join(manifest['sha256'])}")
+          f"v{manifest['bootloader_version']}, {'signed' if manifest['signed'] else 'UNSIGNED (no-sign bench)'}, "
+          f"members {', '.join(manifest['sha256'])}")
     return 0
 
 

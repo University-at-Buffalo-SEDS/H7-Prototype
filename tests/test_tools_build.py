@@ -44,9 +44,14 @@ class ParserTests(unittest.TestCase):
                     parse(*argv)
 
     def test_build_options_and_configure_command(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        lckey, pub = Path(tmp.name, "team.lckey"), Path(tmp.name, "team.pub")
+        lckey.write_text("x")
+        pub.write_text("x")
         args = parse("build", "--release", "--encryption", "--key-file", "config/dev_e2e.key",
-                     "--app-version", "1.4.2", "--bootloader-version", "3",
-                     "--signing-key", "config/dev_bootloader_signing.key", "--sedsnet-ref", "dev",
+                     "--app-version", "1.4.2", "--bootloader-version", "4",
+                     "--signing-key", str(lckey), "--public-key", str(pub), "--sedsnet-ref", "dev",
                      "--no-watchdog")
         with mock.patch("os.getcwd", return_value=str(REPO_ROOT)):
             opts = build.options_from_args(args)
@@ -54,11 +59,12 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(cmd[:7], ["cmake", "-S", str(REPO_ROOT), "-B", str(REPO_ROOT / "build" / "Release"),
                                    "-G", "Ninja"])
         for flag in ("-DCMAKE_BUILD_TYPE=Release", "-DH7_ENABLE_ENCRYPTION=ON", "-DENABLE_BOARD_WATCHDOG=OFF",
-                     "-DSEDSNET_GIT_REF=dev", "-DLAUNCHCORE_APP_VERSION=1.4.2", "-DH7_BOOTLOADER_VERSION=3",
+                     "-DSEDSNET_GIT_REF=dev", "-DLAUNCHCORE_APP_VERSION=1.4.2", "-DH7_BOOTLOADER_VERSION=4",
+                     "-DH7_SIGNING=ON", f"-DH7_SIGNING_KEY_FILE={lckey.resolve()}",
+                     f"-DH7_SIGNING_PUBLIC_KEYS={pub.resolve()}",
                      f"-DCMAKE_TOOLCHAIN_FILE={REPO_ROOT / 'cmake' / 'gcc-arm-none-eabi.cmake'}"):
             self.assertIn(flag, cmd)
         self.assertTrue(any(c.startswith("-DH7_ENCRYPTION_KEY_FILE=/") for c in cmd))
-        self.assertTrue(any(c.startswith("-DH7_BOOTLOADER_SIGNING_KEY_FILE=/") for c in cmd))
         self.assertEqual(build.build_command(opts), ["cmake", "--build", str(opts.build_dir), "--parallel"])
 
     def test_default_configure_leaves_cmake_defaults(self):
@@ -67,12 +73,28 @@ class ParserTests(unittest.TestCase):
         self.assertIn("-DH7_ENABLE_ENCRYPTION=OFF", cmd)
         self.assertIn("-DENABLE_BOARD_WATCHDOG=ON", cmd)
         self.assertIn("-DSEDSNET_GIT_REF=main", cmd)
-        self.assertFalse(any("APP_VERSION" in c or "BOOTLOADER_VERSION" in c or "KEY_FILE" in c for c in cmd))
+        # Debug: no-sign bench bootloader; the key settings are always explicit
+        # (empty = LaunchCore's team key) so an old value never lingers in the cache.
+        for flag in ("-DH7_SIGNING=OFF", "-DH7_SIGNING_KEY_FILE=", "-DH7_SIGNING_PUBLIC_KEYS="):
+            self.assertIn(flag, cmd)
+        self.assertFalse(any("APP_VERSION" in c or "BOOTLOADER_VERSION" in c or "ENCRYPTION_KEY_FILE" in c
+                             for c in cmd))
+
+    def test_signing_defaults_per_mode(self):
+        signing = lambda *argv: build.options_from_args(parse("build", *argv)).signing
+        self.assertFalse(signing())
+        self.assertTrue(signing("--release"))
+        self.assertTrue(signing("--flight"))
+        self.assertTrue(signing("--sign"))
+        self.assertFalse(signing("--release", "--no-sign"))
 
     def test_option_validation(self):
-        for argv in (("build", "--app-version", "1.2"), ("build", "--bootloader-version", "1"),
+        for argv in (("build", "--app-version", "1.2"), ("build", "--bootloader-version", "2"),
                      ("build", "--key-file", "config/dev_e2e.key"),
-                     ("build", "--signing-key", "/nonexistent/key")):
+                     ("build", "--signing-key", "/nonexistent/key"),
+                     ("build", "--public-key", "/nonexistent/key.pub"),
+                     ("build", "--flight", "--no-sign"),
+                     ("build", "--flight", "--encryption", "--key-file", "config/dev_e2e.key")):
             with self.assertRaises(build.FriendlyError):
                 build.options_from_args(parse(*argv))
 
@@ -87,8 +109,6 @@ class BoardConfigTests(unittest.TestCase):
         self.assertEqual(layout.persist_sectors, [3, 4])
         self.assertEqual(layout.slot_a_base, SLOT_A)
         self.assertEqual(layout.slot_b_base, SLOT_B)
-        self.assertEqual(build.bootloader_erase_sectors(layout, False), [1, 2])
-        self.assertEqual(build.bootloader_erase_sectors(layout, True), [1, 2, 3, 4])
 
     def test_macro_parsing_is_literal_and_strict(self):
         text = ("#define BOARD_PERSIST_BASE 0x08060000u /* comment */\n"
@@ -139,52 +159,6 @@ class ProgrammerTests(unittest.TestCase):
         self.assertEqual(stlink.parse_device_id("\x1b[32mDevice ID   : 0x483\x1b[0m\n"), 0x483)
         self.assertIsNone(stlink.parse_device_id("Error: No STM32 target found!"))
 
-    def fake_run(self, device_id="0x483", fail_program=False):
-        calls = []
-
-        def runner(cmd, **kwargs):
-            calls.append(list(cmd))
-            if kwargs.get("capture_output"):
-                out = f"ST-LINK SN  : 003\nDevice ID   : {device_id}\nDevice name : STM32H72x/H73x\n"
-                return subprocess.CompletedProcess(cmd, 0, out, "")
-            if fail_program:
-                raise subprocess.CalledProcessError(1, cmd)
-            return subprocess.CompletedProcess(cmd, 0)
-        return calls, runner
-
-    def test_verify_target(self):
-        calls, runner = self.fake_run()
-        with redirect_stdout(io.StringIO()):
-            build.verify_stm32_target(QUIET, CLI, "port=SWD", runner=runner)
-        self.assertEqual(calls, [[CLI, "-c", "port=SWD"]])
-        _, wrong = self.fake_run("0x450")
-        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(build.FriendlyError, "found 0x450"):
-            build.verify_stm32_target(QUIET, CLI, "port=SWD", runner=wrong)
-
-    def flash_bootloader(self, erase_persist, size=4096, **fake):
-        layout = build.load_board_layout()
-        with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, build.BOOTLOADER_BIN).write_bytes(bytes(size))
-            calls, runner = self.fake_run(**fake)
-            with mock.patch.object(build.subprocess, "run", runner), redirect_stdout(io.StringIO()):
-                build.flash_bootloader(QUIET, Path(tmp), layout, CLI, "port=SWD", erase_persist)
-            return calls, str(Path(tmp, build.BOOTLOADER_BIN))
-
-    def test_flash_bootloader_commands(self):
-        calls, binary = self.flash_bootloader(False)
-        self.assertEqual(calls, [[CLI, "-c", "port=SWD"],
-                                 [CLI, "-c", "port=SWD", "-e", "1", "2", "-w", binary, "0x08000000", "-v", "-rst"]])
-        calls, binary = self.flash_bootloader(True)
-        self.assertEqual(calls[1][3:8], ["-e", "1", "2", "3", "4"])
-
-    def test_flash_bootloader_refusals(self):
-        with self.assertRaisesRegex(build.FriendlyError, "0x480"):
-            self.flash_bootloader(False, device_id="0x480")
-        with self.assertRaisesRegex(build.FriendlyError, "bootloader region"):
-            self.flash_bootloader(False, size=0x20001)
-        with self.assertRaisesRegex(build.FriendlyError, "failed"):
-            self.flash_bootloader(False, fail_program=True)
-
     def test_detect_vcp(self):
         P = lambda dev, vid, pid: SimpleNamespace(device=dev, vid=vid, pid=pid)
         ports = [P("/dev/tty.usbmodem1", 0x0483, 0x374E), P("/dev/cu.usbmodem2", 0x0483, 0x374B),
@@ -199,33 +173,87 @@ class ProgrammerTests(unittest.TestCase):
 
 
 class CommandTests(unittest.TestCase):
-    def test_recover_command(self):
-        script = Path("/b/_deps/sedslaunchcore-src/tools/launchcore_recover.py")
-        cmd = build.recover_command(script, "/dev/cu.x", Path("/b/a.img"), SLOT_A, 30,
-                                    [CLI, "-c", "port=SWD", "-rst"])
-        self.assertEqual(cmd, [sys.executable, str(script), "/dev/cu.x", "/b/a.img",
-                               "--slot-base", "0x90040000", "--baud", "115200",
-                               "--wait-for-bootloader", "30",
-                               "--reset-command", f"{CLI} -c port=SWD -rst"])
-        self.assertNotIn("--reset-command", build.recover_command(script, "/dev/cu.x", Path("/a"), SLOT_A, 5))
+    def test_flash_stages(self):
+        self.assertEqual(build.flash_stages("all", False), "bootloader,app,verify")
+        self.assertEqual(build.flash_stages("all", True), "bootloader,app,provision,verify")
+        self.assertEqual(build.flash_stages("app", False), "app,verify")
+        self.assertEqual(build.flash_stages("bootloader", True), "bootloader")
+        self.assertEqual(build.flash_stages("provision", True), "provision,verify")
+        with self.assertRaisesRegex(build.FriendlyError, "--provision-e2e"):
+            build.flash_stages("provision", False)
 
-    @unittest.skipIf(LAUNCHCORE is None, "LaunchCore tools not found")
-    def test_recover_flags_exist_upstream(self):
-        upstream = (LAUNCHCORE / "tools" / "launchcore_recover.py").read_text(encoding="utf-8")
-        cmd = build.recover_command(Path("/s"), "/dev/x", Path("/i"), SLOT_A, 5, [CLI, "-rst"])
+    def fake_build_dir(self, tmp, signing):
+        build_dir = Path(tmp, "Release")
+        tool = build.launchcore_dir(build_dir) / "tools" / "launchcore_flash.py"
+        tool.parent.mkdir(parents=True)
+        tool.touch()
+        (build_dir / "CMakeCache.txt").write_text(f"H7_SIGNING:BOOL={'ON' if signing else 'OFF'}\n"
+                                                  "H7_SIGNING_KEY_FILE:FILEPATH=/keys/team.lckey\n"
+                                                  "H7_SIGNING_PUBLIC_KEYS:STRING=/keys/a.pub;/keys/b.pub\n")
+        return build_dir
+
+    def test_flash_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build_dir = self.fake_build_dir(tmp, True)
+            args = parse("flash", "--release", "--provision-e2e", "e2e-h7", "--provision-entry", "device-name=str:h7",
+                         "--manual-reset", "--erase-persist", "--dry-run", "--wait", "12")
+            cmd = build.flash_command(build_dir, Path("/p.json"), args, "bootloader,app,provision,verify",
+                                      "/dev/cu.st", CLI)
+            self.assertEqual(cmd[:6], [sys.executable, str(build.launchcore_dir(build_dir) / "tools" /
+                                                           "launchcore_flash.py"), "--profile", "/p.json",
+                                       "--stage", "bootloader,app,provision,verify"])
+            for flag in ("--manual-reset", "--erase-persist", "--dry-run"):
+                self.assertIn(flag, cmd)
+            self.assertEqual(cmd[cmd.index("--port") + 1], "/dev/cu.st")
+            self.assertEqual(cmd[cmd.index("--programmer-cli") + 1], CLI)
+            self.assertEqual(cmd[cmd.index("--key-file") + 1], "/keys/team.lckey")
+            entries = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--provision-entry"]
+            self.assertEqual(entries, ["e2e-key=secret:e2e-h7", "e2e-key-id=u32:0x48370001", "device-name=str:h7"])
+            plain = build.flash_command(build_dir, Path("/p.json"), parse("flash"), "app,verify", None, None)
+            self.assertNotIn("--key-file", plain)
+            self.assertNotIn("--port", plain)
+
+    @unittest.skipIf(LAUNCHCORE is None or not (LAUNCHCORE / "tools" / "launchcore_flash.py").is_file(),
+                     "LaunchCore 3.0 tools not found")
+    def test_flash_flags_exist_upstream(self):
+        upstream = (LAUNCHCORE / "tools" / "launchcore_flash.py").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            build_dir = self.fake_build_dir(tmp, True)
+            args = parse("flash", "--provision-e2e", "e", "--manual-reset", "--erase-persist", "--dry-run",
+                         "--no-bind-uid")
+            cmd = build.flash_command(build_dir, Path("/p"), args, "all", "/dev/x", CLI)
         for flag in (arg for arg in cmd if arg.startswith("--")):
             self.assertIn(f'"{flag}"', upstream)
 
-    def test_recover_script_requires_configured_build(self):
+    @unittest.skipIf(LAUNCHCORE is None or not (LAUNCHCORE / "tools" / "launchcore_flash.py").is_file(),
+                     "LaunchCore 3.0 tools not found")
+    def test_flash_profile_loads_upstream(self):
+        sys.path.insert(0, str(LAUNCHCORE / "tools"))
+        import json
+        import launchcore_flash
+        layout = build.load_board_layout()
+        for signing in (False, True):
+            with tempfile.TemporaryDirectory() as tmp:
+                build_dir = self.fake_build_dir(tmp, signing)
+                path = build_dir / build.FLASH_PROFILE
+                path.write_text(json.dumps(build.flash_profile(build_dir, layout, "port=SWD mode=UR")))
+                profile = launchcore_flash.Profile.load(path)
+                self.assertEqual(profile.name, "h7-prototype")
+                self.assertEqual(profile.device_id, 0x483)
+                self.assertEqual(profile.programmer["connect"], "port=SWD mode=UR")
+                self.assertEqual(profile.bootloader_file, build_dir / build.BOOTLOADER_BIN)
+                self.assertEqual((profile.bootloader_address, profile.bootloader_max_size), (0x08000000, 0x20000))
+                self.assertEqual((profile.erase_sectors, profile.persist_sectors), ([1, 2], [3, 4]))
+                self.assertEqual((profile.slot_a_base, profile.app), (SLOT_A, build_dir / build.SLOT_A_IMAGE))
+                self.assertEqual(profile.public_keys,
+                                 [Path("/keys/a.pub"), Path("/keys/b.pub")] if signing else [])
+
+    def test_launchcore_tool_requires_configured_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             for config, hint in (("Debug", "./build.py build first"),
                                  ("Release", "./build.py build --release first")):
                 with self.assertRaisesRegex(build.FriendlyError, re.escape(hint)):
-                    build.launchcore_recover_script(Path(tmp, config))
-            script = Path(tmp, "Release", "_deps", "sedslaunchcore-src", "tools", "launchcore_recover.py")
-            script.parent.mkdir(parents=True)
-            script.touch()
-            self.assertEqual(build.launchcore_recover_script(Path(tmp, "Release")), script)
+                    build.launchcore_tool(Path(tmp, config), "launchcore_flash.py")
 
     def test_ota_test_package_commands(self):
         self.assertEqual(build.ota_command(Path("/ui/h7-ui"), "/dev/cu.usb", Path("/b/H7.h7fw"), True, Path("/k")),
@@ -233,10 +261,10 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(build.ota_command(Path("/u"), "p", Path("/f"), False, None), ["/u", "ota", "--port", "p", "/f"])
         self.assertEqual(build.test_command(),
                          [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"])
-        cmd = build.package_command(Path("/b"), "1.0.0", 2, Path("/b/o.h7fw"), True)
+        cmd = build.package_command(Path("/b"), "1.0.0", 3, Path("/b/o.h7fw"), True)
         self.assertIn("--bootloader-bundle", cmd)
         self.assertEqual(cmd[cmd.index("--app-version") + 1], "1.0.0")
-        self.assertNotIn("--bootloader-bundle", build.package_command(Path("/b"), "1.0.0", 2, Path("/o"), False))
+        self.assertNotIn("--bootloader-bundle", build.package_command(Path("/b"), "1.0.0", 3, Path("/o"), False))
 
     def test_clean_refuses_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -251,30 +279,29 @@ class CommandTests(unittest.TestCase):
         with self.assertRaisesRegex(build.FriendlyError, "SWD"):
             build.do_flash(QUIET, parse("flash", "--stage", "app", "--erase-persist", "--no-build"))
 
-    @unittest.skipIf(LAUNCHCORE is None, "LaunchCore tools not found")
-    def test_flash_app_runs_recovery_client(self):
-        layout = build.load_board_layout()
-        with tempfile.TemporaryDirectory() as tmp:
-            image = make_image(Path(tmp), SLOT_A)
-            image.rename(Path(tmp, build.SLOT_A_IMAGE))
-            script = Path(tmp, "_deps", "sedslaunchcore-src", "tools", "launchcore_recover.py")
-            script.parent.mkdir(parents=True)
-            script.touch()
-            ran = []
-            with mock.patch.object(build, "pyserial_available", return_value=True), \
-                    mock.patch.object(build, "run", lambda ui, cmd, **kw: ran.append(cmd)), \
-                    redirect_stdout(io.StringIO()):
-                build.flash_app(QUIET, Path(tmp), layout, "/dev/cu.st", CLI, "port=SWD", 30, False)
-                build.flash_app(QUIET, Path(tmp), layout, "/dev/cu.st", None, "port=SWD", 12, False)
-            self.assertEqual(ran[0][1:6], [str(script), "/dev/cu.st", str(Path(tmp, build.SLOT_A_IMAGE)),
-                                           "--slot-base", f"0x{layout.slot_a_base:08X}"])
-            self.assertIn(f"{CLI} -c port=SWD -rst", ran[0])
-            self.assertNotIn("--reset-command", ran[1])
-            make_image(Path(tmp), SLOT_B).rename(Path(tmp, build.SLOT_A_IMAGE))
-            with mock.patch.object(build, "pyserial_available", return_value=True), \
-                    self.assertRaisesRegex(build.FriendlyError, "slot A"):
-                build.flash_app(QUIET, Path(tmp), layout, "/dev/cu.st", CLI, "port=SWD", 30, False)
+    def test_flight_flash_needs_provisioned_e2e_key(self):
+        args = parse("flash", "--flight", "--encryption", "--no-build")
+        with self.assertRaisesRegex(build.FriendlyError, "--provision-e2e"):
+            build.do_flash(QUIET, args)
+        with self.assertRaisesRegex(build.FriendlyError, "--provision-e2e"):
+            build.do_flash(QUIET, parse("flash", "--stage", "provision", "--no-build"))
 
+    def test_do_flash_runs_launchcore_flash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build_dir = self.fake_build_dir(tmp, False)
+            ran = []
+            args = parse("flash", "--release", "--no-build", "--port", "/dev/cu.st", "--stm32prog-cli", CLI)
+            opts = build.options_from_args(args)
+            with mock.patch.object(build, "options_from_args", return_value=mock.Mock(
+                    flight=False, encryption=False, build_dir=build_dir)), \
+                    mock.patch.object(build, "run", lambda ui, cmd, **kw: ran.append(cmd)), \
+                    mock.patch.object(build.stlink, "find_programmer_cli", return_value=CLI), \
+                    redirect_stdout(io.StringIO()):
+                build.do_flash(QUIET, args)
+            self.assertEqual(opts.build_type, "Release")
+            self.assertEqual(len(ran), 1)
+            self.assertEqual(ran[0][ran[0].index("--stage") + 1], "bootloader,app,verify")
+            self.assertTrue((build_dir / build.FLASH_PROFILE).is_file())
 
 if __name__ == "__main__":
     unittest.main()

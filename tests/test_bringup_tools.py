@@ -2,8 +2,8 @@
 everywhere: nothing here opens a serial port, runs STM32_Programmer_CLI or
 touches an ST-Link.
 
-- build.py flash/ota/package orchestration (stages, paths, arguments)
-- bootloader bundle creation exactly as cmake/launchcore_h7.cmake does it
+- build.py flash (LaunchCore's launchcore_flash.py), ota and package orchestration
+- bootloader bundle creation and signing exactly as cmake/launchcore_h7.cmake does it
 - slot bases agree across board_config.h, mkpackage, recovery and the images
 - the inspection helpers (symbols, decode) and the checklist itself
 """
@@ -47,23 +47,25 @@ def no_processes():
 
 
 class FlashOrchestration(unittest.TestCase):
+    """build.py flash -> LaunchCore's launchcore_flash.py (one process, mocked)."""
+
     def run_flash(self, *argv, cli_found=CLI):
-        events = []
+        ran = []
         args = parse("flash", "--no-build", *argv)
         with tempfile.TemporaryDirectory() as tmp, no_processes(), \
                 mock.patch.object(build, "REPO_ROOT", Path(tmp)), \
-                mock.patch.object(build, "require_cli", lambda explicit: events.append(("cli", explicit)) or CLI), \
+                mock.patch.object(build, "require_cli", lambda explicit: CLI), \
                 mock.patch.object(build.stlink, "find_programmer_cli", return_value=cli_found), \
-                mock.patch.object(build, "flash_bootloader",
-                                  lambda ui, d, layout, cli, connect, erase: events.append(("bootloader", d.name, cli, connect, erase))), \
-                mock.patch.object(build, "flash_app",
-                                  lambda ui, d, layout, port, cli, connect, wait, manual: events.append(("app", d.name, port, cli, wait, manual))), \
-                mock.patch.object(build.time, "sleep", lambda s: events.append(("sleep", s))), \
+                mock.patch.object(build, "resolve_vcp_port", lambda port: port or "/dev/ttyACM9"), \
+                mock.patch.object(build, "launchcore_tool", lambda d, name: Path("/lc/tools", name)), \
+                mock.patch.object(build, "run", lambda ui, cmd, **kw: ran.append(cmd)), \
                 mock.patch.object(build, "BuildOptions", self.options_in(Path(tmp))):
             out = io.StringIO()
             with redirect_stdout(out):
                 build.do_flash(QUIET, args)
-        return events, out.getvalue()
+            profile = json.loads(next(Path(tmp).rglob(build.FLASH_PROFILE)).read_text())
+        self.assertEqual(len(ran), 1)
+        return ran[0], profile, out.getvalue()
 
     @staticmethod
     def options_in(root):
@@ -76,32 +78,58 @@ class FlashOrchestration(unittest.TestCase):
             return opts
         return factory
 
+    @staticmethod
+    def arg(cmd, flag):
+        return cmd[cmd.index(flag) + 1] if flag in cmd else None
+
     def test_all_stages_in_order(self):
-        events, _ = self.run_flash("--port", "/dev/ttyACM0", "--erase-persist")
-        self.assertEqual([e[0] for e in events], ["cli", "bootloader", "sleep", "app"])
-        self.assertEqual(events[1], ("bootloader", "Debug", CLI, "port=SWD", True))
-        self.assertEqual(events[3], ("app", "Debug", "/dev/ttyACM0", CLI, 30.0, False))
+        cmd, profile, _ = self.run_flash("--port", "/dev/ttyACM0", "--erase-persist")
+        self.assertEqual(cmd[1], "/lc/tools/launchcore_flash.py")
+        self.assertEqual(self.arg(cmd, "--stage"), "bootloader,app,verify")
+        self.assertEqual(self.arg(cmd, "--port"), "/dev/ttyACM0")
+        self.assertEqual(self.arg(cmd, "--programmer-cli"), CLI)
+        self.assertIn("--erase-persist", cmd)
+        self.assertEqual(profile["erase_sectors"], [1, 2])
+        self.assertEqual(profile["persist_sectors"], [3, 4])
+        self.assertEqual(profile["programmer"]["connect"], "port=SWD")
+        self.assertTrue(profile["bootloader"]["file"].endswith("/build/Debug/" + build.BOOTLOADER_BIN))
 
     def test_bootloader_stage_stops_with_hint(self):
         for mode, flag in (((), ""), (("--release",), " --release"), (("--flight",), " --flight")):
-            events, out = self.run_flash("--stage", "bootloader", *mode)
-            self.assertEqual([e[0] for e in events], ["cli", "bootloader"])
+            cmd, _, out = self.run_flash("--stage", "bootloader", *mode)
+            self.assertEqual(self.arg(cmd, "--stage"), "bootloader")
+            self.assertIsNone(self.arg(cmd, "--port"))
             self.assertIn("./build.py flash --stage app --no-build" + flag + "\n", out)
 
     def test_app_stage(self):
-        events, _ = self.run_flash("--stage", "app", "--release", "--wait", "12")
-        self.assertEqual(events, [("app", "Release", None, CLI, 12.0, False)])
-        events, out = self.run_flash("--stage", "app", cli_found=None)
-        self.assertEqual(events, [("app", "Debug", None, None, 30.0, False)])
+        cmd, _, _ = self.run_flash("--stage", "app", "--release", "--wait", "12")
+        self.assertEqual((self.arg(cmd, "--stage"), self.arg(cmd, "--wait")), ("app,verify", "12"))
+        self.assertEqual(self.arg(cmd, "--port"), "/dev/ttyACM9")
+        cmd, _, out = self.run_flash("--stage", "app", cli_found=None)
+        self.assertIsNone(self.arg(cmd, "--programmer-cli"))
         self.assertIn("reset the board by hand", out)
-        events, _ = self.run_flash("--stage", "app", "--manual-reset")
-        self.assertEqual(events, [("app", "Debug", None, None, 30.0, True)])
+        cmd, _, _ = self.run_flash("--stage", "app", "--manual-reset")
+        self.assertIn("--manual-reset", cmd)
+
+    def test_provisioning(self):
+        cmd, _, _ = self.run_flash("--flight", "--encryption", "--provision-e2e", "e2e-h7-001")
+        self.assertEqual(self.arg(cmd, "--stage"), "bootloader,app,provision,verify")
+        entries = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--provision-entry"]
+        self.assertEqual(entries, ["e2e-key=secret:e2e-h7-001", "e2e-key-id=u32:0x48370001"])
+        self.assertTrue(self.arg(cmd, "--key-file").endswith("keys/seds-signing.lckey"))
+        cmd, _, _ = self.run_flash("--stage", "provision", "--provision-entry", "device-name=str:h7")
+        self.assertEqual(self.arg(cmd, "--stage"), "provision,verify")
+
+    def test_dry_run_needs_no_hardware(self):
+        cmd, _, _ = self.run_flash("--dry-run", cli_found=None)
+        self.assertIn("--dry-run", cmd)
+        self.assertIsNone(self.arg(cmd, "--port"))
 
 
 class OtaAndPackage(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()  # macOS: /var -> /private/var
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -169,49 +197,62 @@ class OtaAndPackage(unittest.TestCase):
         self.assertNotIn("bootloader_bundle", manifest)
 
 
-@unittest.skipIf(LAUNCHCORE is None, "LaunchCore tools not found")
+@unittest.skipIf(LAUNCHCORE is None or not (LAUNCHCORE / "tools" / "launchcore_signing.py").is_file(),
+                 "LaunchCore 3.0 tools not found")
 class BundleCreation(unittest.TestCase):
-    """The two commands cmake/launchcore_h7.cmake runs for the .lcbundle, with a temp key."""
+    """The bundle as cmake/launchcore_h7.cmake makes it: mkbundle.py --no-sign, then
+    (signing builds) tools/sign_release.py signs it in place with the key file."""
 
-    def tool(self, name, *args, check=True):
-        return subprocess.run([sys.executable, str(LAUNCHCORE / "tools" / name), *map(str, args)],
-                              capture_output=True, text=True, check=check)
+    def tool(self, name, *args, check=True, env=None):
+        return subprocess.run([sys.executable, str(name), *map(str, args)],
+                              capture_output=True, text=True, check=check, env=env)
 
     def test_cmake_rule_shape(self):
         text = (REPO_ROOT / "cmake" / "launchcore_h7.cmake").read_text()
-        self.assertIn('--key-file "${H7_BOOTLOADER_SIGNING_KEY_FILE}"', text)
-        self.assertIn('--max-size "${LAUNCHCORE_BOOTLOADER_SIZE}"', text)
         self.assertIn('--bootloader-version "${H7_BOOTLOADER_VERSION}"', text)
+        self.assertIn("${_h7_bundle_sign_args}", text)
+        self.assertIn('tools/sign_release.py"', text)
+        self.assertIn("--key-file \"${H7_SIGNING_KEY_FILE_EFFECTIVE}\"", text)
+        self.assertIn("launchcore_enable_signing(TARGET ${H7_BOOTLOADER} KEYS ${H7_SIGNING_PUBLIC_KEYS_EFFECTIVE})", text)
+        self.assertIn("USES_TERMINAL", text)
 
-    def test_sign_bundle_verify(self):
+    def test_sign_release_signs_and_verifies(self):
         layout = build.load_board_layout()
+        tools = LAUNCHCORE / "tools"
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            key, other = tmp / "k.key", tmp / "other.key"
-            for path in (key, other):
-                path.write_text(secrets.token_hex(32) + "\n")
-                path.chmod(0o600)
+            passphrase = tmp / "pass"
+            passphrase.write_text("correct horse battery staple orbit rocket valve\n")
+            passphrase.chmod(0o600)
+            env = dict(os.environ, LAUNCHCORE_NO_KEYRING="1")
+            keys = {}
+            for name in ("team", "other"):
+                self.tool(tools / "launchcore_keys.py", "new", "--key-file", tmp / f"{name}.lckey",
+                          "--passphrase-file", passphrase, "--no-keyring", "--kdf-memory-mib", 64,
+                          "--kdf-iterations", 2, env=env)
+                keys[name] = (tmp / f"{name}.lckey", tmp / f"{name}.pub")
             boot = tmp / "boot.bin"
             boot.write_bytes(struct.pack("<II", 0x24050000, 0x08000199) + os.urandom(4000))
-            sig, bundle = tmp / "boot.sig", tmp / "boot.lcbundle"
-            self.tool("sign_bootloader.py", "sign", "--bootloader", boot, "--key-file", key,
-                      "--max-size", layout.bootloader_size, "--output", sig)
-            self.assertEqual(sig.stat().st_size, 32)
-            self.tool("mkbundle.py", "--bootloader", boot, "--bootloader-version", 3,
-                      "--bootloader-signature", sig, "--output", bundle)
-            ok = self.tool("sign_bootloader.py", "verify", "--key-file", key, "--bundle", bundle)
-            self.assertIn("signature valid", ok.stdout)
-            # The key never appears in the tools' output.
-            self.assertNotIn(key.read_text().strip(), ok.stdout + ok.stderr)
-            bad = self.tool("sign_bootloader.py", "verify", "--key-file", other, "--bundle", bundle, check=False)
+            bundle = tmp / "boot.lcbundle"
+            self.tool(tools / "mkbundle.py", "--bootloader", boot, "--bootloader-version", 4, "--no-sign",
+                      "--output", bundle)
+            image = make_image(tmp, SLOT_A, "1.0.0", 3000, "a")
+            sign = REPO_ROOT / "tools" / "sign_release.py"
+            ok = self.tool(sign, "--launchcore", LAUNCHCORE, "--key-file", keys["team"][0], "--pub", keys["team"][1],
+                           "--image", image, "--bundle", bundle, "--stamp", tmp / "stamp",
+                           "--passphrase-file", passphrase, "--no-keyring", env=env)
+            self.assertIn("signed the bootloader", ok.stdout)
+            self.assertTrue((tmp / "stamp").is_file())
+            verify = self.tool(tools / "launchcore_sign.py", "verify", "--pub", keys["team"][1], image, bundle)
+            self.assertIn("bundle signature valid", verify.stdout)
+            other = self.tool(tools / "launchcore_sign.py", "verify", "--pub", keys["other"][1], bundle, check=False)
+            self.assertNotEqual(other.returncode, 0)
+            # Signing with a key the public-key list does not hold fails the build.
+            bad = self.tool(sign, "--launchcore", LAUNCHCORE, "--key-file", keys["other"][0], "--pub", keys["team"][1],
+                            "--bundle", bundle, "--passphrase-file", passphrase, "--no-keyring", env=env, check=False)
             self.assertEqual(bad.returncode, 1)
-            dev = self.tool("sign_bootloader.py", "verify", "--key-file",
-                            REPO_ROOT / "config" / "dev_bootloader_signing.key", "--bundle", bundle, check=False)
-            self.assertEqual(dev.returncode, 1)
-            boot.write_bytes(bytes(layout.bootloader_size + 1))
-            big = self.tool("sign_bootloader.py", "sign", "--bootloader", boot, "--key-file", key,
-                            "--max-size", layout.bootloader_size, "--output", sig, check=False)
-            self.assertNotEqual(big.returncode, 0)
+            self.assertIn("does not verify", bad.stderr)
+            self.assertLessEqual(boot.stat().st_size, layout.bootloader_size)
 
 
 class RollbackTestImage(unittest.TestCase):
@@ -242,12 +283,13 @@ class SlotBases(unittest.TestCase):
         self.assertEqual((layout.slot_a_base, layout.slot_b_base), (SLOT_A, SLOT_B))
         self.assertEqual(mkpackage.slot_bases(), {"A": SLOT_A, "B": SLOT_B})
         self.assertEqual(mkpackage.DEFAULT_SLOT_BASE, {"A": SLOT_A, "B": SLOT_B})
-        cmd = build.recover_command(Path("/s"), "/dev/x", Path("/i"), layout.slot_a_base, 5)
-        self.assertEqual(cmd[cmd.index("--slot-base") + 1], "0x90040000")
+        profile = build.flash_profile(Path("/b"), layout, "port=SWD", base={"name": "h7-prototype"})
+        self.assertEqual(profile["slot_a_base"], "0x90040000")
 
     def test_built_artifacts_if_present(self):
         """When a build exists, its images, package and bundle match the layout."""
-        dirs = [d for d in (REPO_ROOT / "build" / n for n in ("Debug", "Release")) if (d / build.PACKAGE).is_file()]
+        dirs = [d for d in (REPO_ROOT / "build" / n for n in ("Debug", "Release", "Flight"))
+                if (d / build.PACKAGE).is_file()]
         if not dirs:
             self.skipTest("no build")
         for bdir in dirs:
@@ -259,11 +301,16 @@ class SlotBases(unittest.TestCase):
                 manifest = json.loads(archive.read("manifest.json"))
             self.assertEqual(manifest["slot_base"], {"A": "0x90040000", "B": "0x91040000"})
             self.assertLessEqual((bdir / build.BOOTLOADER_BIN).stat().st_size, 0x20000)
-            if LAUNCHCORE is not None and build.cache_value(bdir, "H7_FLIGHT_BUILD") != "ON":
-                ok = subprocess.run([sys.executable, str(LAUNCHCORE / "tools" / "sign_bootloader.py"), "verify",
-                                     "--key-file", str(REPO_ROOT / "config" / "dev_bootloader_signing.key"),
-                                     "--bundle", str(bdir / build.BOOTLOADER_BUNDLE)], capture_output=True, text=True)
-                self.assertEqual(ok.returncode, 0, ok.stderr)
+            # Signing builds: every artifact verifies with the build's trusted keys.
+            tool = build.launchcore_dir(bdir) / "tools" / "launchcore_sign.py"
+            if build.cache_value(bdir, "H7_SIGNING") == "ON" and tool.is_file():
+                pubs = [arg for pub in build.public_key_files(bdir) for arg in ("--pub", str(pub))]
+                ok = subprocess.run([sys.executable, str(tool), "verify", *pubs,
+                                     *(str(bdir / n) for n in (build.SLOT_A_IMAGE, build.SLOT_B_IMAGE,
+                                                               build.BOOTLOADER_BUNDLE))],
+                                    capture_output=True, text=True)
+                self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            self.assertEqual(manifest["signed"], build.cache_value(bdir, "H7_SIGNING") == "ON")
 
 
 def boot_info_blob(flags=0x06, ext=0x3, slot=0, size=96, corrupt=False):

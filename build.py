@@ -11,14 +11,25 @@ ST-Link cannot program HyperFlash, so a full flash is two stages:
      stays in recovery, and resets the MCU.
   2. app: the slot-A image is streamed to the bootloader's recovery protocol
      (LCRP, USART2 at 115200) over the ST-Link V3 virtual COM port. The
-     bootloader writes HyperFlash, validates CRC32 + SHA-256 and boots it.
+     bootloader writes HyperFlash, validates CRC32 + SHA-256 (+ the Ed25519
+     signature on a signing bootloader) and boots it.
+  3. provision (optional): a provisioning record with the vehicle's SEDSnet
+     E2E key, stored by the bootloader in internal flash (sector 6).
+Both are LaunchCore's tools/launchcore_flash.py with a board profile generated
+from config/h7-prototype.flash.json and Bootloader/board_config.h.
+
+Signing (LaunchCore 3.0, docs/flight-keys.md): Debug builds a no-sign bench
+bootloader and unsigned images; Release and --flight build a signing
+bootloader and sign the images and bundle with the team key
+(keys/seds-signing.lckey in LaunchCore), asking for its passphrase once per
+build unless `launchcore_keys.py remember` stored it in the OS password store.
 
 Examples
   ./build.py build                          # Debug build, everything
   ./build.py build --release --app-version 1.2.0 --encryption
-  ./build.py build --flight --encryption --signing-key ~/h7-keys/signing.key \
-                   --key-file ~/h7-keys/e2e.key  # docs/flight-keys.md
-  ./build.py keygen --output ~/h7-keys/signing.key
+  ./build.py build --flight --encryption --app-version 1.3.0   # docs/flight-keys.md
+  ./build.py flash --flight --provision-e2e e2e-h7-prototype   # + the vehicle's E2E key
+  ./build.py flash --dry-run                # print every SWD/LCRP step, touch nothing
   ./build.py protect --profile wrp --bor-level 3  # dry run: prints the option-byte plan
   ./build.py symbols                        # bring-up variables: addresses + read commands
   ./build.py decode bootinfo dump.txt       # decode memory read back with STM32_Programmer_CLI
@@ -221,7 +232,9 @@ class BuildOptions:
     key_file: Optional[Path] = None
     app_version: Optional[str] = None
     bootloader_version: Optional[int] = None
-    signing_key: Optional[Path] = None
+    signing_key: Optional[Path] = None       # .lckey; None: CMake default (LaunchCore team key)
+    public_keys: list = field(default_factory=list)  # .pub files; empty: CMake default
+    sign: Optional[bool] = None              # None: Debug unsigned, Release/flight signed
     sedsnet_ref: str = "main"
     watchdog: bool = True
     test_crash_after_ms: int = 0
@@ -237,6 +250,12 @@ class BuildOptions:
     @property
     def toolchain_file(self) -> Path:
         return self.toolchain or (self.repo_root / "cmake" / "gcc-arm-none-eabi.cmake")
+
+    @property
+    def signing(self) -> bool:
+        if self.sign is not None:
+            return self.sign
+        return self.flight or self.build_type != "Debug"
 
 
 def build_type_from_args(args: argparse.Namespace) -> str:
@@ -263,8 +282,8 @@ def options_from_args(args: argparse.Namespace) -> BuildOptions:
     if app_version is not None and not re.fullmatch(r"\d+\.\d+\.\d+", app_version):
         raise FriendlyError(f"--app-version {app_version!r} must be MAJOR.MINOR.PATCH (e.g. 1.2.3)")
     bl_version = getattr(args, "bootloader_version", None)
-    if bl_version is not None and bl_version < 2:
-        raise FriendlyError("--bootloader-version must be an integer >= 2")
+    if bl_version is not None and bl_version < 3:
+        raise FriendlyError("--bootloader-version must be an integer >= 3 (LaunchCore 3.0 bootloaders)")
     crash_ms = getattr(args, "test_crash_after_ms", None) or 0
     if crash_ms and not TEST_CRASH_MIN_MS <= crash_ms < TEST_CRASH_MAX_MS:
         raise FriendlyError(f"--test-crash-after-ms must be {TEST_CRASH_MIN_MS}..{TEST_CRASH_MAX_MS - 1} "
@@ -274,6 +293,13 @@ def options_from_args(args: argparse.Namespace) -> BuildOptions:
     key_file = _abs(getattr(args, "key_file", None))
     if key_file is not None and not getattr(args, "encryption", False):
         raise FriendlyError("--key-file only applies with --encryption")
+    sign = getattr(args, "sign", None)
+    if getattr(args, "flight", False):
+        if sign is False:
+            raise FriendlyError("--no-sign makes a no-sign bench bootloader; never in a flight build")
+        if key_file is not None:
+            raise FriendlyError("Flight images carry no E2E key: provision the vehicle's key at flash time "
+                                "(./build.py flash --flight --provision-e2e NAME; docs/flight-keys.md)")
     opts = BuildOptions(
         build_type=build_type_from_args(args),
         encryption=bool(getattr(args, "encryption", False)),
@@ -281,6 +307,8 @@ def options_from_args(args: argparse.Namespace) -> BuildOptions:
         app_version=app_version,
         bootloader_version=bl_version,
         signing_key=_abs(getattr(args, "signing_key", None)),
+        public_keys=[_abs(path) for path in (getattr(args, "public_key", None) or [])],
+        sign=sign,
         sedsnet_ref=getattr(args, "sedsnet_ref", None) or "main",
         watchdog=not getattr(args, "no_watchdog", False),
         generator=getattr(args, "generator", "Ninja") or "Ninja",
@@ -288,7 +316,8 @@ def options_from_args(args: argparse.Namespace) -> BuildOptions:
         flight=bool(getattr(args, "flight", False)),
         test_crash_after_ms=crash_ms,
     )
-    for label, path in (("--key-file", opts.key_file), ("--signing-key", opts.signing_key)):
+    for label, path in (("--key-file", opts.key_file), ("--signing-key", opts.signing_key),
+                        *(("--public-key", path) for path in opts.public_keys)):
         if path is not None and not path.is_file():
             raise FriendlyError(f"{label} {path} does not exist")
     return opts
@@ -304,6 +333,11 @@ def configure_command(opts: BuildOptions) -> list[str]:
         f"-DENABLE_BOARD_WATCHDOG={'ON' if opts.watchdog else 'OFF'}",
         f"-DSEDSNET_GIT_REF={opts.sedsnet_ref}",
         f"-DH7_FLIGHT_BUILD={'ON' if opts.flight else 'OFF'}",
+        f"-DH7_SIGNING={'ON' if opts.signing else 'OFF'}",
+        # Explicit (empty = LaunchCore's team key) so a key from an earlier
+        # configure never lingers in the cache.
+        f"-DH7_SIGNING_KEY_FILE={opts.signing_key or ''}",
+        f"-DH7_SIGNING_PUBLIC_KEYS={';'.join(str(path) for path in opts.public_keys)}",
         # Always explicit, so a rollback test image never lingers in the cache.
         f"-DH7_TEST_CRASH_AFTER_MS={opts.test_crash_after_ms}",
         # CMake's packaging/signing steps run with the same (venv) interpreter.
@@ -316,8 +350,6 @@ def configure_command(opts: BuildOptions) -> list[str]:
         cmd.append(f"-DLAUNCHCORE_APP_VERSION={opts.app_version}")
     if opts.bootloader_version is not None:
         cmd.append(f"-DH7_BOOTLOADER_VERSION={opts.bootloader_version}")
-    if opts.signing_key is not None:
-        cmd.append(f"-DH7_BOOTLOADER_SIGNING_KEY_FILE={opts.signing_key}")
     return cmd
 
 
@@ -351,70 +383,79 @@ def cache_value(build_dir: Path, key: str) -> Optional[str]:
     return None
 
 
-def check_flight_options(ui: UI, opts: BuildOptions) -> list:
-    """Flight builds: refuse dev keys, keys inside the repo, loose permissions (docs/flight-keys.md)."""
+def check_flight_options(ui: UI, opts: BuildOptions) -> None:
+    """Flight builds: signed, watchdog on, no compiled-in E2E key (docs/flight-keys.md)."""
     if not opts.flight:
-        return []
+        return
     if opts.watchdog is False:
         raise FriendlyError("--no-watchdog is a diagnostic option; a flight build keeps IWDG1 on.")
-    try:
-        keys = flight_keys.check_flight_keys(opts.signing_key, opts.key_file, opts.encryption, opts.repo_root)
-    except flight_keys.KeyPolicyError as error:
-        raise FriendlyError(str(error))
-    for key in keys:
-        ui.say("ok", f"Flight {key.label}: {key.path} (fingerprint {key.short})")
+    if not opts.signing:
+        raise FriendlyError("A flight build is always signed.")
     if not opts.encryption:
         ui.say("warn", "Flight build without --encryption: the SEDSnet link is not end-to-end encrypted.")
-    return keys
 
 
-def make_private_dir(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        path.chmod(0o700)
+def launchcore_dir(build_dir: Path) -> Path:
+    """LaunchCore checkout CMake fetched into this build directory."""
+    return build_dir / "_deps" / "sedslaunchcore-src"
 
 
-def flight_post_checks(ui: UI, opts: BuildOptions, keys: list, runner=None) -> None:
-    """After a flight build: the cache uses the checked keys, no artifact carries a
-    development key, and the bootloader bundle verifies with the flight signing key."""
+def launchcore_tool(build_dir: Path, name: str) -> Path:
+    script = launchcore_dir(build_dir) / "tools" / name
+    if not script.is_file():
+        raise FriendlyError(
+            f"LaunchCore's {name} ({script}) is missing: the {build_dir.name} build directory has not been "
+            "configured. Run ./build.py build" + mode_flag(build_dir) + " first.")
+    return script
+
+
+def signing_key_file(build_dir: Path) -> Path:
+    """The .lckey this build signs with (CMake default: LaunchCore's team key)."""
+    cached = cache_value(build_dir, "H7_SIGNING_KEY_FILE")
+    return Path(cached) if cached else launchcore_dir(build_dir) / "keys" / "seds-signing.lckey"
+
+
+def public_key_files(build_dir: Path) -> list[Path]:
+    """The .pub files the signing bootloader of this build trusts."""
+    cached = cache_value(build_dir, "H7_SIGNING_PUBLIC_KEYS")
+    if cached:
+        return [Path(item) for item in cached.split(";") if item]
+    return [launchcore_dir(build_dir) / "keys" / "seds-signing.pub"]
+
+
+def flight_post_checks(ui: UI, opts: BuildOptions, runner=None) -> None:
+    """After a flight build: the cache is a signed flight configuration, every
+    image and the bundle verify with the trusted public keys, and no artifact
+    carries the development E2E key."""
     runner = runner or subprocess.run
     build_dir = opts.build_dir
-    expected = {"H7_FLIGHT_BUILD": "ON", "CMAKE_BUILD_TYPE": "Release"}
-    for key in keys:
-        name = "H7_BOOTLOADER_SIGNING_KEY_FILE" if key.label.startswith("bootloader") else "H7_ENCRYPTION_KEY_FILE"
-        expected[name] = str(key.path)
+    expected = {"H7_FLIGHT_BUILD": "ON", "CMAKE_BUILD_TYPE": "Release", "H7_SIGNING": "ON"}
     for name, value in expected.items():
         actual = cache_value(build_dir, name)
-        same = actual is not None and (actual == value or (value.startswith("/") and
-                                                           Path(actual).resolve() == Path(value)))
-        if not same:
+        if actual != value:
             raise FriendlyError(f"Flight build check: {name} in {build_dir / 'CMakeCache.txt'} is {actual!r}, "
                                 f"expected {value!r}. Delete {build_dir} and rebuild.")
-    dev_keys = {}
-    for name in flight_keys.DEV_KEY_NAMES:
-        path = opts.repo_root / "config" / name
-        if path.is_file():
-            dev_keys[name] = flight_keys.key_bytes(path)
     blobs = {name: (build_dir / name).read_bytes()
              for name in (BOOTLOADER_BIN, SLOT_A_IMAGE, SLOT_B_IMAGE, BOOTLOADER_BUNDLE)
              if (build_dir / name).is_file()}
     if len(blobs) != 4:
         raise FriendlyError(f"Flight build check: missing artifacts in {build_dir}")
+    dev_keys = {name: flight_keys.key_bytes(opts.repo_root / "config" / name)
+                for name in flight_keys.DEV_KEY_NAMES if (opts.repo_root / "config" / name).is_file()}
     hits = flight_keys.scan_for_keys(blobs, dev_keys)
     if hits:
         raise FriendlyError("Flight build check: development key bytes found in " + ", ".join(hits))
-    signing = next(key for key in keys if key.label.startswith("bootloader"))
-    verify = [sys.executable, str(launchcore_dir(build_dir) / "tools" / "sign_bootloader.py"), "verify",
-              "--key-file", str(signing.path), "--bundle", str(build_dir / BOOTLOADER_BUNDLE)]
+    verify = [sys.executable, str(launchcore_tool(build_dir, "launchcore_sign.py")), "verify"]
+    for pub in public_key_files(build_dir):
+        verify += ["--pub", str(pub)]
+    verify += [str(build_dir / name) for name in (SLOT_A_IMAGE, SLOT_B_IMAGE, BOOTLOADER_BUNDLE)]
     result = runner(verify, capture_output=True, text=True)
     if result.returncode != 0:
-        raise FriendlyError("Flight build check: the bootloader bundle does not verify with the flight "
-                            "signing key.\n" + ((result.stdout or "") + (result.stderr or "")).strip())
-    make_private_dir(build_dir)
-    ui.say("ok", "Flight checks passed: flight keys in the cache, no development key in any artifact, "
-                 "bundle signature verified with the flight signing key.")
-    ui.say("warn", f"{build_dir} holds the flight keys (generated sources and binaries): keep it private "
-                   "and remove it with ./build.py clean --flight when done.")
+        raise FriendlyError("Flight build check: an image or the bundle does not verify with the trusted "
+                            "public keys.\n" + ((result.stdout or "") + (result.stderr or "")).strip())
+    ui.say("ok", "Flight checks passed: signed flight configuration, every image and the bundle verify with "
+                 "the trusted public keys, no development key in any artifact.")
+    ui.say("info", "Flash it with: ./build.py flash --flight --no-build --provision-e2e <vehicle secret>")
 
 
 def do_build(ui: UI, opts: BuildOptions) -> Path:
@@ -424,23 +465,22 @@ def do_build(ui: UI, opts: BuildOptions) -> Path:
     if not opts.toolchain_file.is_file():
         raise FriendlyError(f"Toolchain file not found: {opts.toolchain_file}\n"
                             "Pass --toolchain <file> to override.")
-    keys = check_flight_options(ui, opts)
+    check_flight_options(ui, opts)
     ensure_toolchain_on_path(ui)
-    if opts.flight:
-        make_private_dir(opts.build_dir)
-    else:
-        opts.build_dir.mkdir(parents=True, exist_ok=True)
+    opts.build_dir.mkdir(parents=True, exist_ok=True)
+    if opts.signing:
+        ui.say("info", "Signed build: the images and bootloader bundle are signed at the end of the build "
+                       "(passphrase prompt unless stored with launchcore_keys.py remember).")
     run(ui, configure_command(opts), cwd=opts.repo_root, what="CMake configure")
     run(ui, build_command(opts), cwd=opts.repo_root, what="Build")
     summarize_build(ui, opts.build_dir)
     if opts.flight:
-        flight_post_checks(ui, opts, keys)
+        flight_post_checks(ui, opts)
     return opts.build_dir
-
 
 def summarize_build(ui: UI, build_dir: Path) -> None:
     settings = [(key, cache_value(build_dir, key)) for key in (
-        "LAUNCHCORE_APP_VERSION", "H7_BOOTLOADER_VERSION", "H7_ENABLE_ENCRYPTION",
+        "LAUNCHCORE_APP_VERSION", "H7_BOOTLOADER_VERSION", "H7_SIGNING", "H7_ENABLE_ENCRYPTION",
         "ENABLE_BOARD_WATCHDOG", "SEDSNET_GIT_REF", "H7_FLIGHT_BUILD", "H7_TEST_CRASH_AFTER_MS")]
     shown = ", ".join(f"{k}={v}" for k, v in settings if v is not None)
     if shown:
@@ -483,50 +523,6 @@ def require_cli(explicit: Optional[str]) -> str:
     return cli
 
 
-def verify_stm32_target(ui: UI, cli: str, connect: str, runner=None) -> None:
-    """Refuse to flash anything but an STM32H735 (device ID 0x483)."""
-    runner = runner or subprocess.run
-    ui.say("run", " ".join(shlex.quote(c) for c in stlink.probe_command(cli, connect)))
-    try:
-        device_id, output = stlink.probe_device_id(cli, connect, runner=runner)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise FriendlyError(f"Could not run STM32_Programmer_CLI: {error}")
-    if device_id != DEVICE_ID:
-        actual = f"0x{device_id:03X}" if device_id is not None else "no device"
-        tail = "\n".join(output.strip().splitlines()[-6:])
-        raise FriendlyError(
-            f"Refusing to flash: expected STM32H735 (device ID 0x{DEVICE_ID:03X}), found {actual}.\n"
-            "Check the ST-Link USB cable, the SWD wiring and target power. If the app holds the "
-            "debug port, try --stm32prog-connect \"port=SWD mode=UR reset=HWrst\".\n" + tail)
-    ui.say("ok", f"Connected to STM32H735 (device ID 0x{DEVICE_ID:03X})")
-
-
-def bootloader_erase_sectors(layout: BoardLayout, erase_persist: bool) -> list[int]:
-    sectors = list(layout.metadata_sectors)
-    if erase_persist:
-        sectors += layout.persist_sectors
-    return sorted(set(sectors))
-
-
-def flash_bootloader(ui: UI, build_dir: Path, layout: BoardLayout, cli: str, connect: str,
-                     erase_persist: bool, runner=None) -> None:
-    bin_path = require_artifact(build_dir, BOOTLOADER_BIN)
-    size = bin_path.stat().st_size
-    if size == 0 or size > layout.bootloader_size:
-        raise FriendlyError(f"{BOOTLOADER_BIN} is {size} bytes; the bootloader region holds "
-                            f"{layout.bootloader_size}.")
-    verify_stm32_target(ui, cli, connect, runner=runner)
-    sectors = bootloader_erase_sectors(layout, erase_persist)
-    ui.say("info", f"Erasing LaunchCore metadata (sectors "
-                   f"{', '.join(map(str, layout.metadata_sectors))}) so the bootloader enters recovery.")
-    if erase_persist:
-        ui.say("warn", f"Also erasing {PERSIST_CONTENTS} at 0x{layout.persist_base:08X} (sectors "
-                       f"{', '.join(map(str, layout.persist_sectors))}).")
-    run(ui, stlink.program_command(cli, connect, bin_path, layout.flash_base, sectors, reset=True),
-        what="STM32_Programmer_CLI")
-    ui.say("ok", f"Bootloader programmed at 0x{layout.flash_base:08X} and verified; target reset.")
-
-
 def pyserial_available() -> bool:
     try:
         import serial  # noqa: F401
@@ -553,67 +549,77 @@ def resolve_vcp_port(explicit: Optional[str], comports=None) -> str:
     return ports[0]
 
 
-def launchcore_dir(build_dir: Path) -> Path:
-    """LaunchCore checkout CMake fetched into this build directory."""
-    return build_dir / "_deps" / "sedslaunchcore-src"
+E2E_KEY_ID = 0x48370001  # App/Inc/sedsnet_hw_crypto.h H7_E2E_KEY_ID
+FLASH_PROFILE_BASE = REPO_ROOT / "config" / "h7-prototype.flash.json"
+FLASH_PROFILE = "h7-prototype.flash.json"
 
 
-def launchcore_recover_script(build_dir: Path) -> Path:
-    script = launchcore_dir(build_dir) / "tools" / "launchcore_recover.py"
-    if not script.is_file():
-        raise FriendlyError(
-            f"LaunchCore's recovery client {script} is missing: the {build_dir.name} build directory "
-            "has not been configured. Run ./build.py build" + mode_flag(build_dir) + " first.")
-    return script
-
-
-def recover_command(script: Path, port: str, image: Path, slot_base: int, wait: float,
-                    reset_cmd: Optional[list[str]] = None, baud: int = 115200) -> list[str]:
-    cmd = [sys.executable, str(script), port, str(image), "--slot-base", f"0x{slot_base:08X}",
-           "--baud", str(baud), "--wait-for-bootloader", f"{wait:g}"]
-    if reset_cmd:
-        cmd += ["--reset-command", shlex.join(reset_cmd)]
-    return cmd
-
-
-def flash_app(ui: UI, build_dir: Path, layout: BoardLayout, port: Optional[str],
-              cli: Optional[str], connect: str, wait: float, manual_reset: bool) -> None:
-    image_path = require_artifact(build_dir, SLOT_A_IMAGE)
-    script = launchcore_recover_script(build_dir)
-    image = image_path.read_bytes()
-    try:
-        header = parse_image_header(image)
-    except FormatError as error:
-        raise FriendlyError(f"{SLOT_A_IMAGE}: {error}")
-    if header.slot_base_addr != layout.slot_a_base:
-        raise FriendlyError(f"{SLOT_A_IMAGE} is linked for 0x{header.slot_base_addr:08X}; recovery "
-                            f"installs slot A (0x{layout.slot_a_base:08X}).")
-    if len(image) > layout.slot_a_size:
-        raise FriendlyError(f"{SLOT_A_IMAGE} ({len(image)} bytes) exceeds slot A "
-                            f"({layout.slot_a_size} bytes).")
-    if not pyserial_available():
-        raise FriendlyError("pyserial is missing: run without --no-venv (build.py installs it into .venv), "
-                            "or python3 -m pip install pyserial")
-    vcp = resolve_vcp_port(port)
-    reset_cmd = None
-    if cli is not None and not manual_reset:
-        reset_cmd = stlink.reset_command(cli, connect)
-        ui.say("info", "The target is reset over SWD while the recovery client polls the VCP.")
+def flash_profile(build_dir: Path, layout: BoardLayout, connect: str, base: Optional[dict] = None) -> dict:
+    """The launchcore_flash.py board profile for this build: config/h7-prototype.flash.json
+    plus everything that follows from board_config.h and the build directory."""
+    import json
+    profile = dict(base if base is not None else json.loads(FLASH_PROFILE_BASE.read_text()))
+    profile.update({
+        "device_id": f"0x{DEVICE_ID:03X}",
+        "programmer": {**profile.get("programmer", {}), "connect": connect},
+        "bootloader": {"file": str(build_dir / BOOTLOADER_BIN), "address": f"0x{layout.flash_base:08X}",
+                       "max_size": f"0x{layout.bootloader_size:X}"},
+        "erase_sectors": list(layout.metadata_sectors),
+        "persist_sectors": list(layout.persist_sectors),
+        "slot_a_base": f"0x{layout.slot_a_base:08X}",
+        "app": str(build_dir / SLOT_A_IMAGE),
+    })
+    if cache_value(build_dir, "H7_SIGNING") == "ON":
+        profile["signing"] = {"public_keys": [str(path) for path in public_key_files(build_dir)]}
     else:
-        ui.say("step", f"Press the board's RESET button now (waiting up to {wait:g} s).")
-    ui.say("info", f"Streaming {SLOT_A_IMAGE} v{header.version} ({len(image):,} bytes) over {vcp} "
-                   "(115200 baud: about 11 KiB/s).")
-    try:
-        run(ui, recover_command(script, vcp, image_path, layout.slot_a_base, wait, reset_cmd),
-            what="Recovery upload")
-    except FriendlyError as error:
-        raise FriendlyError(
-            f"{error}\nPossible fixes:\n"
-            "- Make sure the bootloader is flashed: ./build.py flash --stage bootloader\n"
-            "- Check that the ST-Link VCP is wired to the board's USART2 header (P5/P6) and that no "
-            "other program (serial monitor) has the port open.\n"
-            "- Retry with --manual-reset and press RESET when prompted.")
-    ui.say("ok", "Application installed in slot A; the board is booting it.")
+        profile.pop("signing", None)
+    return profile
+
+
+def provision_entries(args: argparse.Namespace) -> list[str]:
+    entries = []
+    if getattr(args, "provision_e2e", None):
+        entries += [f"e2e-key=secret:{args.provision_e2e}", f"e2e-key-id=u32:0x{E2E_KEY_ID:08X}"]
+    entries += list(getattr(args, "provision_entry", None) or [])
+    return entries
+
+
+def flash_stages(stage: str, provisioning: bool) -> str:
+    """build.py --stage -> launchcore_flash.py --stage. verify resets the board
+    into the application after the recovery session."""
+    if stage == "bootloader":
+        return "bootloader"
+    if stage == "provision":
+        if not provisioning:
+            raise FriendlyError("--stage provision needs --provision-e2e NAME or --provision-entry TAG=KIND:VALUE")
+        return "provision,verify"
+    lcrp = ["app"] + (["provision"] if provisioning else []) + ["verify"]
+    return ",".join((["bootloader"] if stage == "all" else []) + lcrp)
+
+
+def flash_command(build_dir: Path, profile_path: Path, args: argparse.Namespace, stages: str,
+                  port: Optional[str], cli: Optional[str]) -> list[str]:
+    cmd = [sys.executable, str(launchcore_tool(build_dir, "launchcore_flash.py")),
+           "--profile", str(profile_path), "--stage", stages, "--wait", f"{args.wait:g}"]
+    if port:
+        cmd += ["--port", port]
+    if cli:
+        cmd += ["--programmer-cli", cli]
+    if args.manual_reset:
+        cmd.append("--manual-reset")
+    if persist_choice(args):
+        cmd.append("--erase-persist")
+    if getattr(args, "dry_run", False):
+        cmd.append("--dry-run")
+    entries = provision_entries(args)
+    if entries:
+        key_file = _abs(getattr(args, "signing_key", None)) or signing_key_file(build_dir)
+        cmd += ["--key-file", str(key_file)]
+        for entry in entries:
+            cmd += ["--provision-entry", entry]
+        if getattr(args, "no_bind_uid", False):
+            cmd.append("--no-bind-uid")
+    return cmd
 
 
 def persist_choice(args: argparse.Namespace) -> bool:
@@ -623,36 +629,50 @@ def persist_choice(args: argparse.Namespace) -> bool:
 def do_flash(ui: UI, args: argparse.Namespace) -> None:
     opts = options_from_args(args)
     stage = args.stage
-    erase_persist = persist_choice(args)
-    if stage == "app" and erase_persist:
+    if stage in ("app", "provision") and persist_choice(args):
         raise FriendlyError("--erase-persist needs SWD: use --stage bootloader or --stage all.")
+    entries = provision_entries(args)
+    if opts.flight and opts.encryption and stage != "bootloader" and not entries:
+        raise FriendlyError("A flight image has no E2E key of its own: give the vehicle's secret, e.g. "
+                            "--provision-e2e e2e-<vehicle> (docs/flight-keys.md).")
     layout = load_board_layout()
     if not args.no_build:
         do_build(ui, opts)
     build_dir = opts.build_dir
     if not build_dir.is_dir():
-        raise FriendlyError(f"{build_dir} does not exist. Run ./build.py build first.")
-
-    cli: Optional[str] = None
-    if stage in ("all", "bootloader"):
-        cli = require_cli(args.stm32prog_cli)
-        ui.say("info", f"Stage 1/2: bootloader over SWD ({cli})" if stage == "all"
-               else f"Bootloader over SWD ({cli})")
-        flash_bootloader(ui, build_dir, layout, cli, args.stm32prog_connect, erase_persist)
-        if stage == "bootloader":
-            ui.say("step", "The bootloader is waiting in recovery (metadata erased). Install the app "
-                           "with: ./build.py flash --stage app --no-build" + mode_flag(build_dir))
-            return
-        time.sleep(0.5)  # let the bootloader start its recovery loop
-    if stage in ("all", "app"):
-        if cli is None and not args.manual_reset:
-            cli = stlink.find_programmer_cli(args.stm32prog_cli)
-            if cli is None:
-                ui.say("warn", "STM32_Programmer_CLI not found; you will need to reset the board by hand.")
-        if stage == "all":
-            ui.say("info", "Stage 2/2: application over the bootloader recovery link")
-        flash_app(ui, build_dir, layout, args.port, cli, args.stm32prog_connect, args.wait,
-                  args.manual_reset)
+        raise FriendlyError(f"{build_dir} does not exist. Run ./build.py build{mode_flag(build_dir)} first.")
+    stages = flash_stages(stage, bool(entries))
+    dry_run = getattr(args, "dry_run", False)
+    cli = stlink.find_programmer_cli(args.stm32prog_cli)
+    if cli is None:
+        if "bootloader" in stages and not dry_run:
+            require_cli(args.stm32prog_cli)  # raises with install hints
+        if not args.manual_reset and not dry_run:
+            ui.say("warn", "STM32_Programmer_CLI not found; you will need to reset the board by hand.")
+    port = args.port
+    if stages != "bootloader" and not dry_run:
+        port = resolve_vcp_port(args.port)
+    profile_path = build_dir / FLASH_PROFILE
+    import json
+    profile_path.write_text(json.dumps(flash_profile(build_dir, layout, args.stm32prog_connect), indent=2) + "\n")
+    if cache_value(build_dir, "H7_SIGNING") != "ON":
+        ui.say("warn", "No-sign bench bootloader (Debug): it checks no signatures. Never fly it.")
+    ui.say("info", f"Stages: {stages} (LaunchCore launchcore_flash.py, profile {profile_path})")
+    try:
+        run(ui, flash_command(build_dir, profile_path, args, stages, port, cli), what="launchcore_flash")
+    except FriendlyError as error:
+        raise FriendlyError(
+            f"{error}\nPossible fixes:\n"
+            "- Make sure the bootloader is flashed: ./build.py flash --stage bootloader\n"
+            "- Check that the ST-Link VCP is wired to the board's USART2 header (P5/P6) and that no "
+            "other program (serial monitor) has the port open.\n"
+            "- Retry with --manual-reset and press RESET when prompted.\n"
+            "- A signing bootloader refuses unsigned images: flash a Release build, or re-flash the "
+            "bootloader stage of this build first.")
+    if stage == "bootloader":
+        ui.say("step", "The bootloader is waiting in recovery (metadata erased). Install the app "
+                       "with: ./build.py flash --stage app --no-build" + mode_flag(build_dir))
+    elif not dry_run:
         ui.say("step", "Done. Later updates can go over USB: ./build.py ota --port <usb device>")
 
 
@@ -733,7 +753,7 @@ def do_package(ui: UI, args: argparse.Namespace) -> None:
         ui.say("warn", f"{BOOTLOADER_BUNDLE} not found; packaging without a bootloader update.")
     if bl_version is None:
         cached = cache_value(build_dir, "H7_BOOTLOADER_VERSION")
-        bl_version = int(cached) if cached and cached.isdigit() else 2
+        bl_version = int(cached) if cached and cached.isdigit() else 3
     output = Path(args.output).resolve() if args.output else build_dir / PACKAGE
     run(ui, package_command(build_dir, app_version, bl_version, output, bundle.is_file()),
         what="mkpackage")
@@ -768,15 +788,6 @@ def do_clean(ui: UI, args: argparse.Namespace) -> None:
     size = sum(f.stat().st_size for f in target.rglob("*") if f.is_file() and not f.is_symlink())
     shutil.rmtree(target)
     ui.say("ok", f"Removed {target} ({size / 1048576:.1f} MiB)")
-
-
-def do_keygen(ui: UI, args: argparse.Namespace) -> None:
-    try:
-        key = flight_keys.generate_key_file(Path(args.output), REPO_ROOT)
-    except flight_keys.KeyPolicyError as error:
-        raise FriendlyError(str(error))
-    ui.say("ok", f"Wrote a new 32-byte key to {key.path} (mode 600, fingerprint {key.short}).")
-    ui.say("info", "Back it up offline and record the fingerprint (docs/flight-keys.md).")
 
 
 def parse_decode_args(items: list[str]) -> dict[str, int]:
@@ -895,22 +906,30 @@ def add_mode(sp: argparse.ArgumentParser) -> None:
     mode.add_argument("--debug", action="store_true", help="Debug build in build/Debug (default).")
     mode.add_argument("--release", action="store_true", help="Release build in build/Release.")
     mode.add_argument("--flight", action="store_true",
-                      help="Flight build in build/Flight: Release, keys outside the repository, development "
-                           "keys refused (docs/flight-keys.md).")
+                      help="Flight build in build/Flight: Release, always signed, no compiled-in E2E key "
+                           "(docs/flight-keys.md).")
 
 
 def add_build_options(sp: argparse.ArgumentParser) -> None:
     add_mode(sp)
     sp.add_argument("--encryption", action="store_true",
                     help="Enable end-to-end encryption (H7_ENABLE_ENCRYPTION=ON).")
-    sp.add_argument("--key-file", help="Encryption key file (default config/dev_e2e.key; "
-                                       "required outside the repo with --flight --encryption).")
+    sp.add_argument("--key-file", help="Development E2E key compiled in as the fallback for boards without "
+                                       "a provisioned key (default config/dev_e2e.key; refused with --flight).")
     sp.add_argument("--app-version", help="Application version M.m.p (default 1.0.0).")
     sp.add_argument("--bootloader-version", type=int,
-                    help="Bootloader version, integer >= 2 (default 2).")
-    sp.add_argument("--signing-key", help="Bootloader HMAC signing key (default "
-                                          "config/dev_bootloader_signing.key; required outside the repo "
-                                          "with --flight).")
+                    help="Bootloader version, integer >= 3 (default 3).")
+    sign = sp.add_mutually_exclusive_group()
+    sign.add_argument("--sign", dest="sign", action="store_const", const=True, default=None,
+                      help="Signing bootloader + signed images even for Debug.")
+    sign.add_argument("--no-sign", dest="sign", action="store_const", const=False,
+                      help="No-sign bench bootloader + unsigned images even for Release (refused with --flight).")
+    sp.add_argument("--signing-key", help="Encrypted LaunchCore key file (.lckey) that signs images, bundles "
+                                          "and provisioning records (default: LaunchCore's team key "
+                                          "keys/seds-signing.lckey).")
+    sp.add_argument("--public-key", action="append", metavar="PUB",
+                    help="Public key (.pub) the signing bootloader trusts; repeatable, newest first "
+                         "(default: LaunchCore's keys/seds-signing.pub).")
     sp.add_argument("--sedsnet-ref", choices=["main", "dev"], default="main",
                     help="SEDSnet branch (default main).")
     sp.add_argument("--no-watchdog", action="store_true",
@@ -937,8 +956,18 @@ def make_parser() -> argparse.ArgumentParser:
 
     f = sub.add_parser("flash", help="Flash the bootloader over SWD and the app over the recovery link.")
     add_build_options(f)
-    f.add_argument("--stage", choices=["all", "bootloader", "app"], default="all",
-                   help="all (default) = bootloader then app.")
+    f.add_argument("--stage", choices=["all", "bootloader", "app", "provision"], default="all",
+                   help="all (default) = bootloader, app, provisioning (if any), reset; app = everything "
+                        "after the bootloader; provision = only the provisioning record.")
+    f.add_argument("--provision-e2e", metavar="SECRET",
+                   help="Provision the vehicle's SEDSnet E2E key: the named secret in the key file "
+                        "(e.g. e2e-h7-prototype; launchcore_keys.py add-secret).")
+    f.add_argument("--provision-entry", action="append", metavar="TAG=KIND:VALUE",
+                   help="Extra provisioning entry (launchcore_sign.py provision syntax); repeatable.")
+    f.add_argument("--no-bind-uid", action="store_true",
+                   help="Do not bind the provisioning record to this MCU's UID.")
+    f.add_argument("--dry-run", action="store_true",
+                   help="Print every programmer command and LCRP step; touch nothing.")
     f.add_argument("--port", help="ST-Link VCP serial device (auto-detected with pyserial).")
     persist = f.add_mutually_exclusive_group()
     persist.add_argument("--erase-persist", action="store_true",
@@ -967,8 +996,6 @@ def make_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("clean", help="Remove build/ (or only build/Debug|Release).")
     add_mode(c)
     c.add_argument("--venv", action="store_true", help="Remove the project .venv instead of build output.")
-    k = sub.add_parser("keygen", help="Create a random flight key file outside the repository (mode 600).")
-    k.add_argument("--output", required=True, help="New key file (must not exist; outside the repository).")
     pr = sub.add_parser("protect", help="Dry run: print the option-byte protection plan "
                                         "(docs/flash-protection.md). Never touches the board.")
     pr.add_argument("--profile", choices=option_bytes.PROFILES, default="wrp",
@@ -1002,7 +1029,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     handlers = {"build": lambda: do_build(ui, options_from_args(args)), "flash": lambda: do_flash(ui, args),
                 "ota": lambda: do_ota(ui, args), "clean": lambda: do_clean(ui, args),
                 "test": lambda: do_test(ui, args), "package": lambda: do_package(ui, args),
-                "keygen": lambda: do_keygen(ui, args), "protect": lambda: do_protect(ui, args),
+                "protect": lambda: do_protect(ui, args),
                 "symbols": lambda: do_symbols(ui, args), "decode": lambda: do_decode(ui, args)}
     try:
         handlers[args.cmd]()

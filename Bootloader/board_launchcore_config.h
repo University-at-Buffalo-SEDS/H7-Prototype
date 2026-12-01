@@ -11,9 +11,12 @@
 #define LAUNCHCORE_RECOVERY_LCRP 1
 #define LAUNCHCORE_LCRP_WRITE_ALIGN 16u
 
-/* Bootloader updates carry HMAC-SHA256(key, SHA-256(image)); the key is
- * generated into the build from H7_BOOTLOADER_SIGNING_KEY_FILE. */
-#define LAUNCHCORE_BOOTLOADER_SIGNATURE_HMAC 1
+/* LAUNCHCORE_SIGNING (Ed25519 images, bundles and provisioning records) comes
+ * from CMake: 1 for Release/Flight (H7_SIGNING=ON, keys from
+ * launchcore_enable_signing), 0 for the Debug no-sign bench bootloader. It must
+ * be the same in the bootloader and the application. LAUNCHCORE_VERIFY_AT_BOOT
+ * follows it (full CRC-32 + SHA-256 + signature check of the slot on every
+ * boot, on the CRC unit and HASH peripheral). */
 
 /* Boot-info block in the first 128 bytes of DTCM. The bootloader never uses
  * DTCM; the application linker scripts reserve it (BOOT_INFO_REGION DTCM). */

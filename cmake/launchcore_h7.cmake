@@ -7,7 +7,7 @@ endif()
 FetchContent_Declare(
     sedslaunchcore
     GIT_REPOSITORY https://github.com/University-at-Buffalo-SEDS/SEDSLaunchCore.git
-    GIT_TAG 940508294074f3cecf4efa684fc8e38a7e73d19d   # dev: STM32H7/HyperBus drivers, XIP writer, boot-info, mkimage vector checks
+    GIT_TAG 4d11fbdf712db547bfe1cc6db82a9119d619dba9   # dev (3.0.0): Ed25519 signing, provisioning, LCRP rev 2, CRC unit
     GIT_SHALLOW FALSE)
 FetchContent_GetProperties(sedslaunchcore)
 if(NOT sedslaunchcore_POPULATED)
@@ -27,6 +27,42 @@ include("${LC}/cmake/launchcore_xip.cmake")
 # same memory map as ours.
 h7_check_board_config_matches("${H7_LC_TEMPLATE}/board_config.h")
 
+# ---------------------------------------------------------------- signing (3.0)
+# Release/flight: a signing bootloader that trusts H7_SIGNING_PUBLIC_KEYS, and
+# images + bundle signed with H7_SIGNING_KEY_FILE. Debug: a no-sign bench
+# bootloader (runs signed and unsigned images alike). The application compiles
+# the same LAUNCHCORE_SIGNING so it refuses early what the bootloader would.
+if(H7_SIGNING_KEY_FILE STREQUAL "")
+    set(H7_SIGNING_KEY_FILE_EFFECTIVE "${LC}/keys/seds-signing.lckey")
+else()
+    get_filename_component(H7_SIGNING_KEY_FILE_EFFECTIVE "${H7_SIGNING_KEY_FILE}" ABSOLUTE)
+endif()
+if(H7_SIGNING_PUBLIC_KEYS STREQUAL "")
+    set(H7_SIGNING_PUBLIC_KEYS_EFFECTIVE "${LC}/keys/seds-signing.pub")
+else()
+    set(H7_SIGNING_PUBLIC_KEYS_EFFECTIVE ${H7_SIGNING_PUBLIC_KEYS})
+endif()
+if(H7_SIGNING)
+    set(H7_LC_SIGNING 1)
+    if(NOT EXISTS "${H7_SIGNING_KEY_FILE_EFFECTIVE}")
+        message(FATAL_ERROR "H7_SIGNING_KEY_FILE ${H7_SIGNING_KEY_FILE_EFFECTIVE} does not exist")
+    endif()
+    message(STATUS "H7 signing: images and bundle signed with ${H7_SIGNING_KEY_FILE_EFFECTIVE}; "
+                   "bootloader trusts ${H7_SIGNING_PUBLIC_KEYS_EFFECTIVE}")
+else()
+    set(H7_LC_SIGNING 0)
+endif()
+
+# Hardware CRC-32 (CRC unit) in both images; SHA-256 is already the HASH
+# peripheral (sha256_stm32_hal.c).
+launchcore_select_crc32_backend(OUT H7_CRC32_BACKEND FAMILY STM32H7 SOURCE_VAR H7_CRC32_SOURCE
+    INCLUDE_DIRS "${CMAKE_SOURCE_DIR}/Drivers/CMSIS/Device/ST/STM32H7xx/Include"
+                 "${CMAKE_SOURCE_DIR}/Drivers/CMSIS/Include"
+    DEFINITIONS STM32H735xx)
+if(NOT H7_CRC32_BACKEND STREQUAL "stm32")
+    message(FATAL_ERROR "Expected the STM32H735 CRC unit for LaunchCore's CRC-32 (got ${H7_CRC32_BACKEND})")
+endif()
+
 set(H7_LC_INCLUDES
     "${LC}/bootloader/include"
     "${LC}/update_lib/include"
@@ -36,11 +72,14 @@ set(H7_LC_INCLUDES
 set(H7_LC_DEFINITIONS
     "LAUNCHCORE_CONFIG_FILE=\"board_launchcore_config.h\""
     LAUNCHCORE_BOOTLOADER_VERSION=${H7_BOOTLOADER_VERSION}u
+    LAUNCHCORE_SIGNING=${H7_LC_SIGNING}
     "LAUNCHCORE_STM32_HAL_HEADER=\"stm32h7xx_hal.h\"")
 
 # ---------------------------------------------------------------- application side
 target_sources(h7_app PRIVATE
-    "${LC}/bootloader/src/crc32.c"
+    "${H7_CRC32_SOURCE}"
+    "${LC}/bootloader/src/signing_policy.c"
+    "${LC}/bootloader/src/provision.c"
     "${LC}/bootloader/src/metadata.c"
     "${LC}/bootloader/src/persist.c"
     "${LC}/bootloader/src/image_validate.c"
@@ -114,14 +153,15 @@ endforeach()
 # routing, HyperRAM bring-up) + the STM32H7/HyperBus drivers. The board adds
 # only Bootloader/board_port.c (clock, OCTOSPI init, LCRP over USART2).
 set(H7_BOOTLOADER ${CMAKE_PROJECT_NAME}Bootloader)
-set(_lc_core app_install boot_info boot_select bootloader_update bundle delta crc32 image_validate
+set(_lc_core app_install boot_info boot_select bootloader_update bundle delta image_validate
     metadata persist recovery recovery_install recovery_lcrp storage storage_route main boot_jump
-    hmac_sha256 bootloader_signature_hmac)
+    signing_policy signing_auth provision provision_install)
 list(TRANSFORM _lc_core PREPEND "${LC}/bootloader/src/")
 list(TRANSFORM _lc_core APPEND ".c")
 set(_hal "${CMAKE_SOURCE_DIR}/Drivers/STM32H7xx_HAL_Driver/Src")
 add_executable(${H7_BOOTLOADER}
     ${_lc_core}
+    "${H7_CRC32_SOURCE}"
     "${LAUNCHCORE_SHA256_STM32_HAL_SOURCE}"
     "${H7_LC_TEMPLATE}/platform.c"
     "${H7_LC_TEMPLATE}/storage_external_flash.c"
@@ -152,7 +192,13 @@ add_executable(${H7_BOOTLOADER}
     "${_hal}/stm32h7xx_hal_hash.c"
     "${_hal}/stm32h7xx_hal_hash_ex.c"
     "${_hal}/stm32h7xx_hal_mdma.c")
-launchcore_add_bootloader_signing_key(TARGET ${H7_BOOTLOADER} KEY_FILE "${H7_BOOTLOADER_SIGNING_KEY_FILE}")
+if(H7_SIGNING)
+    # Monocypher backend (~11 KiB, milliseconds per check): the 128 KiB
+    # bootloader sector has room.
+    launchcore_enable_signing(TARGET ${H7_BOOTLOADER} KEYS ${H7_SIGNING_PUBLIC_KEYS_EFFECTIVE})
+else()
+    launchcore_report_no_sign("${H7_BOOTLOADER} (Debug bench build; H7_SIGNING=OFF)")
+endif()
 target_include_directories(${H7_BOOTLOADER} BEFORE PRIVATE ${H7_LC_INCLUDES})
 target_include_directories(${H7_BOOTLOADER} PRIVATE
     "${CMAKE_SOURCE_DIR}/Bootloader"
@@ -190,6 +236,15 @@ add_custom_command(TARGET ${H7_BOOTLOADER} POST_BUILD
     COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${H7_BOOTLOADER}> "${_bootloader_bin}"
     VERBATIM)
 
+# Slot images: Debug labels them NO-SIGN (bench bootloader); signing builds
+# leave them unsigned here and sign them below together with the bundle.
+if(H7_SIGNING)
+    set(_h7_image_sign_args)
+    set(_h7_bundle_sign_args --no-sign)  # signed in place by tools/sign_release.py
+else()
+    set(_h7_image_sign_args --no-sign)
+    set(_h7_bundle_sign_args --no-sign)
+endif()
 function(h7_make_image target slot vector slot_base)
     set(_bin "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.slot${slot}.bin")
     set(_img "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.slot${slot}.launchcore.img")
@@ -200,28 +255,48 @@ function(h7_make_image target slot vector slot_base)
                 --slot-base "${slot_base}" --vector-table "${vector}"
                 --header-size "${H7_IMAGE_HEADER_SIZE}" --cpu cortex-m7
                 --elf $<TARGET_FILE:${target}> --check-vectors error
-                --version "${LAUNCHCORE_APP_VERSION}" --xip
+                --version "${LAUNCHCORE_APP_VERSION}" --xip ${_h7_image_sign_args}
         VERBATIM)
 endfunction()
 h7_make_image(${CMAKE_PROJECT_NAME} A ${BOARD_VECTOR_TABLE} ${BOARD_SLOT_A_BASE})
 h7_make_image(${H7_APP_SLOT_B} B ${BOARD_SLOT_B_VECTOR_TABLE} ${BOARD_SLOT_B_BASE})
+set(_slot_a_img "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.slotA.launchcore.img")
+set(_slot_b_img "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.slotB.launchcore.img")
 
 add_custom_command(OUTPUT "${_bundle}"
-    COMMAND "${Python3_EXECUTABLE}" "${LC}/tools/sign_bootloader.py" sign
-            --bootloader "${_bootloader_bin}" --key-file "${H7_BOOTLOADER_SIGNING_KEY_FILE}"
-            --max-size "${LAUNCHCORE_BOOTLOADER_SIZE}" --output "${_bootloader_bin}.sig"
     COMMAND "${Python3_EXECUTABLE}" "${LC}/tools/mkbundle.py"
             --bootloader "${_bootloader_bin}" --bootloader-version "${H7_BOOTLOADER_VERSION}"
-            --bootloader-signature "${_bootloader_bin}.sig" --output "${_bundle}"
-    DEPENDS ${H7_BOOTLOADER} "${LC}/tools/sign_bootloader.py" "${LC}/tools/mkbundle.py"
+            ${_h7_bundle_sign_args} --output "${_bundle}"
+    DEPENDS ${H7_BOOTLOADER} "${LC}/tools/mkbundle.py"
     VERBATIM)
+
+set(_package_inputs ${CMAKE_PROJECT_NAME} ${H7_APP_SLOT_B} "${_bundle}")
+if(H7_SIGNING)
+    # One passphrase prompt (or the OS password store) for both images and the
+    # bundle; then every signature is checked against the trusted public keys.
+    set(_signed_stamp "${CMAKE_BINARY_DIR}/h7-signed.stamp")
+    set(_pub_args)
+    foreach(_pub IN LISTS H7_SIGNING_PUBLIC_KEYS_EFFECTIVE)
+        list(APPEND _pub_args --pub "${_pub}")
+    endforeach()
+    add_custom_command(OUTPUT "${_signed_stamp}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/sign_release.py"
+                --launchcore "${LC}" --key-file "${H7_SIGNING_KEY_FILE_EFFECTIVE}" ${_pub_args}
+                --image "${_slot_a_img}" --image "${_slot_b_img}" --bundle "${_bundle}"
+                --stamp "${_signed_stamp}"
+        DEPENDS ${CMAKE_PROJECT_NAME} ${H7_APP_SLOT_B} "${_bundle}"
+                "${CMAKE_SOURCE_DIR}/tools/sign_release.py" "${H7_SIGNING_KEY_FILE_EFFECTIVE}"
+        COMMENT "Signing slot images and bootloader bundle (Ed25519)"
+        USES_TERMINAL
+        VERBATIM)
+    list(APPEND _package_inputs "${_signed_stamp}")
+endif()
 add_custom_command(OUTPUT "${_package}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/mkpackage.py"
-            --slot-a "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.slotA.launchcore.img"
-            --slot-b "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.slotB.launchcore.img"
+            --slot-a "${_slot_a_img}" --slot-b "${_slot_b_img}"
             --bootloader-bundle "${_bundle}"
             --app-version "${LAUNCHCORE_APP_VERSION}" --bootloader-version "${H7_BOOTLOADER_VERSION}"
             --output "${_package}"
-    DEPENDS ${CMAKE_PROJECT_NAME} ${H7_APP_SLOT_B} "${_bundle}" "${CMAKE_SOURCE_DIR}/tools/mkpackage.py"
+    DEPENDS ${_package_inputs} "${CMAKE_SOURCE_DIR}/tools/mkpackage.py"
     VERBATIM)
 add_custom_target(h7-package ALL DEPENDS "${_package}")

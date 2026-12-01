@@ -19,7 +19,9 @@ pub const IMAGE_HEADER_STRUCT_SIZE: usize = 164;
 pub const BUNDLE_MAGIC: u32 = 0x4C43_424E;
 pub const BUNDLE_VERSION: u16 = 1;
 pub const BUNDLE_HEADER_SIZE: usize = 172;
-pub const BOOTLOADER_SIGNATURE_MAX: u32 = 64;
+/// Ed25519 (LaunchCore 3.0). A bundle's signature size is this, or 0 for an
+/// unsigned bundle that only a no-sign (bench) bootloader accepts.
+pub const BOOTLOADER_SIGNATURE_SIZE: u32 = 64;
 
 pub mod image_flags {
     pub const XIP: u32 = 1 << 0;
@@ -27,6 +29,8 @@ pub mod image_flags {
     pub const SIGNED: u32 = 1 << 2;
     pub const BOOTLOADER: u32 = 1 << 3;
     pub const APPLICATION: u32 = 1 << 4;
+    /// Packaged unsigned on purpose (mkimage.py --no-sign): no-sign bootloaders only.
+    pub const NOSIGN: u32 = 1 << 5;
 }
 
 fn le16(b: &[u8], o: usize) -> u16 {
@@ -161,10 +165,15 @@ impl LaunchCoreImage {
 
     pub fn describe(&self) -> String {
         format!(
-            "LaunchCore image v{} for slot base 0x{:08x}, {} bytes",
+            "LaunchCore image v{} for slot base 0x{:08x}, {} bytes, {}",
             self.header.version_string(),
             self.header.slot_base_addr,
-            self.bytes.len()
+            self.bytes.len(),
+            if self.header.image_flags & image_flags::SIGNED != 0 {
+                "signed"
+            } else {
+                "unsigned (no-sign bench bootloaders only)"
+            }
         )
     }
 }
@@ -257,8 +266,8 @@ impl LaunchCoreBundle {
             header.app_size
         );
         ensure!(
-            header.bootloader_signature_size > 0 && header.bootloader_signature_size <= BOOTLOADER_SIGNATURE_MAX,
-            "bootloader signature size {} invalid (unsigned bundle?)",
+            header.bootloader_signature_size == 0 || header.bootloader_signature_size == BOOTLOADER_SIGNATURE_SIZE,
+            "bootloader signature size {} invalid (expected {BOOTLOADER_SIGNATURE_SIZE}, or 0 for an unsigned bundle)",
             header.bootloader_signature_size
         );
         let bl = &bytes[header.bootloader_offset as usize..(header.bootloader_offset + header.bootloader_size) as usize];
@@ -279,9 +288,14 @@ impl LaunchCoreBundle {
 
     pub fn describe(&self) -> String {
         format!(
-            "LaunchCore bundle: bootloader version {}, {} bytes",
+            "LaunchCore bundle: bootloader version {}, {} bytes, {}",
             self.header.bootloader_version,
-            self.bytes.len()
+            self.bytes.len(),
+            if self.header.bootloader_signature_size != 0 {
+                "signed"
+            } else {
+                "unsigned (no-sign bench bootloaders only)"
+            }
         )
     }
 }
@@ -589,10 +603,8 @@ pub fn build_test_bundle(bootloader_version: u32, bootloader: &[u8]) -> Vec<u8> 
     h.extend(bootloader_version.to_le_bytes());
     h.extend(crc32fast::hash(bootloader).to_le_bytes());
     h.extend(sha256(bootloader));
-    let mut sig = [0u8; 64];
-    sig[..32].fill(0x5A);
-    h.extend(sig);
-    h.extend(32u32.to_le_bytes());
+    h.extend([0x5Au8; 64]);
+    h.extend(BOOTLOADER_SIGNATURE_SIZE.to_le_bytes());
     h.extend(0u32.to_le_bytes());
     h.extend(0u32.to_le_bytes());
     h.extend([0u8; 32]);
@@ -695,6 +707,25 @@ mod tests {
         bad.push(0);
         assert!(LaunchCoreBundle::parse(bad).is_err());
         assert!(LaunchCoreBundle::parse(build_test_image(A, [1, 0, 0, 0], &payload(64), 0x200)).is_err());
+    }
+
+    /// Rewrites a test bundle's signature size field (offset 124) and header CRC.
+    fn with_signature_size(mut b: Vec<u8>, size: u32) -> Vec<u8> {
+        b[124..128].copy_from_slice(&size.to_le_bytes());
+        let crc = crc32fast::hash(&b[..168]);
+        b[168..172].copy_from_slice(&crc.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn bundle_signature_sizes() {
+        let b = build_test_bundle(3, &payload(256));
+        assert!(LaunchCoreBundle::parse(b.clone()).unwrap().describe().ends_with("signed"));
+        let unsigned = LaunchCoreBundle::parse(with_signature_size(b.clone(), 0)).unwrap();
+        assert!(unsigned.describe().contains("unsigned"));
+        // A 2.x HMAC bundle (32-byte signature) is refused.
+        let err = LaunchCoreBundle::parse(with_signature_size(b, 32)).unwrap_err();
+        assert!(format!("{err:#}").contains("signature size 32"));
     }
 
     #[test]

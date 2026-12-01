@@ -233,17 +233,22 @@ fallback. Three unconfirmed boots roll back to the previous slot.
 A bootloader update is a LaunchCore bundle carrying only a bootloader. It is
 staged in internal flash and applied by the running bootloader on the next
 reset, from RAM. It requires `bootloader_version` greater than the running
-bootloader's and an HMAC-SHA256 signature keyed with the build's
-`BOOTLOADER_SIGNING_KEY` (see README). A power loss while the bootloader
-rewrites itself needs an ST-Link to recover.
+bootloader's. A signing bootloader also requires an Ed25519 signature (over
+the bootloader's SHA-256, version and size) by a key in its table, checked
+before anything is erased; a no-sign bench bootloader accepts an unsigned
+bundle (signature size 0). See [flight-keys.md](flight-keys.md). A power loss
+while the bootloader rewrites itself needs an ST-Link to recover.
 
 ## 5. Bootloader recovery (USART2 via the ST-Link VCP, 115200 8N1)
 
 The ActuatorBoard26 "LCRP" protocol:
 - Frame: `u32 magic 0x5052434C, u8 version 1, u8 opcode, u16 length, u32 offset, u32 crc32`, then the payload.
 - The CRC32 covers the first 12 header bytes, then the payload.
-- Opcodes: INFO 1, BEGIN 2 (offset = image size), DATA 3 (offset must equal expected; multiple of 16 except the last), FINISH 4, ABORT 5, RESET 6.
-- Responses use `opcode | 0x80`. The header `offset` field carries the status. The payload is `{u32 expected_offset, u32 slot_a_size}`.
+- Opcodes (revision 1): INFO 1, BEGIN 2 (offset = image size), DATA 3 (offset must equal expected; multiple of 16 except the last), FINISH 4, ABORT 5, RESET 6.
+- Revision 2 (LaunchCore 3.0, same frame format): CAPS 7 (revision, bootloader version, signing mode and key ids, slot A base, write alignment, provisioning size, device UID), PROV_BEGIN 8 / PROV_DATA 9 / PROV_COMMIT 10 (send a provisioning record), PROV_STATUS 11 (its sequence and SHA-256 only; no command reads the record back). FINISH can ask the bootloader to stay in recovery so provisioning can follow.
+- Responses use `opcode | 0x80`. The header `offset` field carries the status. The INFO payload is `{u32 expected_offset, u32 slot_a_size}`.
+- New statuses: SIGNATURE 7, ROLLBACK 8 (provisioning sequence not newer), DEVICE 9 (record bound to another MCU UID).
+- Host side: LaunchCore's `tools/launchcore_flash.py` (`./build.py flash`) and `tools/launchcore_recover.py` (`--caps`, `--provision`, `--provision-status`).
 
 Recovery always installs a slot-A-linked image. The bootloader enters
 recovery when:

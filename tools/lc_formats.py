@@ -24,8 +24,13 @@ IMAGE_FIELDS = (
     "magic", "header_version", "header_size", "image_size", "image_crc32", "image_sha256",
     "version_major", "version_minor", "version_patch", "version_build", "image_flags",
     "slot_base_addr", "vector_table_addr", "load_addr", "entry_addr", "min_bootloader_version",
-    "reserved0", "reserved1", "signature", "header_crc32",
+    "signature_key_id", "reserved1", "signature", "header_crc32",
 )
+# image_flags (launchcore_image_flags_t)
+IMAGE_FLAG_SIGNED = 1 << 2
+IMAGE_FLAG_NOSIGN = 1 << 5
+# Ed25519 signature size of a signed bundle; 0 means unsigned (no-sign bench).
+BUNDLE_SIGNATURE_SIZE = 64
 
 # launchcore_bundle_header_t (bootloader/include/launchcore/bundle.h)
 BUNDLE_MAGIC = 0x4C43424E
@@ -47,6 +52,10 @@ class ImageHeader:
             return self.fields[name]
         except KeyError as error:
             raise AttributeError(name) from error
+
+    @property
+    def signed(self) -> bool:
+        return bool(self.image_flags & IMAGE_FLAG_SIGNED)
 
     @property
     def version(self) -> str:
@@ -88,4 +97,7 @@ def parse_bundle_header(data: bytes) -> dict:
         raise FormatError("bundle header CRC mismatch")
     if header["header_size"] != BUNDLE_HEADER.size or header["total_size"] != len(data):
         raise FormatError("bundle header_size/total_size do not match the file")
+    if header["bootloader_signature_size"] not in (0, BUNDLE_SIGNATURE_SIZE):
+        raise FormatError(f"bundle signature size {header['bootloader_signature_size']} is neither "
+                          f"{BUNDLE_SIGNATURE_SIZE} (Ed25519) nor 0 (unsigned); a LaunchCore 2.x bundle?")
     return header

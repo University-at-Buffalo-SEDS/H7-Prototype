@@ -55,7 +55,8 @@ def make_image(tmp: Path, slot_base: int, version: str = "1.2.3", payload_size: 
                     "--input", str(raw), "--output", str(out),
                     "--slot-base", hex(slot_base), "--vector-table", hex(slot_base + HEADER_BYTES),
                     "--header-size", hex(HEADER_BYTES), "--version", version, "--xip",
-                    "--min-bootloader-version", "2"], check=True)
+                    "--min-bootloader-version", "2", "--no-sign"], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return out
 
 
@@ -68,14 +69,45 @@ def load_build_module():
 
 
 def make_bundle(tmp: Path, bootloader: Path, version: int, name: str = "bootloader") -> Path:
-    """Bootloader-only bundle via LaunchCore's mkbundle.py (dummy 32-byte signature)."""
+    """Unsigned (no-sign bench) bootloader-only bundle via LaunchCore's mkbundle.py."""
     if LAUNCHCORE is None:
         raise RuntimeError("LaunchCore tools not found")
-    signature = tmp / f"{name}.sig"
-    signature.write_bytes(bytes(range(32)))
     out = tmp / f"{name}.lcbundle"
     subprocess.run([sys.executable, str(LAUNCHCORE / "tools" / "mkbundle.py"),
                     "--bootloader", str(bootloader), "--bootloader-version", str(version),
-                    "--bootloader-signature", str(signature), "--output", str(out)],
-                   check=True, stdout=subprocess.DEVNULL)
+                    "--no-sign", "--output", str(out)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return out
+
+
+class TestSigner:
+    """A throwaway Ed25519 key for tests, in LaunchCore's Signer shape
+    (key_id, sign(message)). Needs the `cryptography` package."""
+
+    def __init__(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        self._key = Ed25519PrivateKey.generate()
+        self.public = self._key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        self.key_id = launchcore_signing().key_id(self.public)
+
+    def sign(self, message: bytes) -> bytes:
+        return self._key.sign(message)
+
+
+def launchcore_signing():
+    if LAUNCHCORE is None:
+        raise RuntimeError("LaunchCore tools not found")
+    if str(LAUNCHCORE / "tools") not in sys.path:
+        sys.path.append(str(LAUNCHCORE / "tools"))
+    import launchcore_signing as signing
+    return signing
+
+
+def sign_files(signer: TestSigner, images=(), bundles=()) -> None:
+    signing = launchcore_signing()
+    for path in images:
+        path.write_bytes(signing.sign_image(path.read_bytes(), signer, resign=True))
+    for path in bundles:
+        path.write_bytes(signing.sign_bundle(path.read_bytes(), signer, resign=True))
+

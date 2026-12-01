@@ -1,2 +1,9 @@
-# Python dependencies for build.py and tools/ (installed into .venv by build.py)
-pyserial>=3.5
+# Python dependencies for build.py and tools/ (installed into .venv by build.py).
+# LaunchCore's host tools (signing, key files, flashing, recovery) run in this
+# venv too, so it carries their pinned packages: keep this block identical to
+# LaunchCore's tools/requirements.txt at the pinned commit
+# (tests/test_venv_bootstrap.py checks it).
+cryptography==50.0.2
+argon2-cffi==25.1.0
+pyserial==3.5
+keyring==25.7.0

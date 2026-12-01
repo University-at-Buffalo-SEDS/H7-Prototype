@@ -11,7 +11,8 @@
  *   0x08040000  LaunchCore metadata copy 1 128 KiB  sector 2
  *   0x08060000  persistent store          256 KiB  sectors 3-4 (two banks)
  *   0x080A0000  bootloader update staging 128 KiB  sector 5
- *   0x080C0000  reserved                  256 KiB  sectors 6-7
+ *   0x080C0000  provisioning record       128 KiB  sector 6 (per-vehicle secrets)
+ *   0x080E0000  reserved                  128 KiB  sector 7
  *
  * HyperFlash (64 MiB, memory mapped at 0x90000000 by OCTOSPI1, 256 KiB sectors):
  *   0x90000000  guard (never written; hybrid 4 KiB parameter sectors if reconfigured)
@@ -43,6 +44,11 @@
 #define BOARD_PERSIST_SIZE 0x00040000u
 #define BOARD_BOOTLOADER_STAGING_BASE 0x080A0000u
 #define BOARD_BOOTLOADER_STAGING_SIZE 0x00020000u
+/* Provisioning record (LaunchCore launchcore/provision.h): the SEDSnet E2E key
+ * and other per-vehicle entries, written by the bootloader over LCRP. Internal
+ * flash, so an RDP regression erases it. The application only reads it. */
+#define BOARD_PROVISION_BASE 0x080C0000u
+#define BOARD_PROVISION_SIZE 0x00020000u
 
 /* HyperFlash geometry. */
 #define BOARD_HYPERFLASH_BASE 0x90000000u

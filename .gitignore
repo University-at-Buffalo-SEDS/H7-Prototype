@@ -95,8 +95,10 @@ __pycache__/
 third_party/embedded-crc32fast/target/
 third_party/embedded-crc32fast/Cargo.lock
 
-# Key files: only the two in-repo development keys are tracked. Flight keys
-# live outside the repository (docs/flight-keys.md).
+# Key files: only the in-repo development E2E key is tracked. Signing keys are
+# encrypted .lckey files (LaunchCore keys/); vehicle E2E keys are secrets in
+# them, installed by provisioning (docs/flight-keys.md). Never commit a
+# passphrase file.
 *.key
-!/config/dev_bootloader_signing.key
 !/config/dev_e2e.key
+*.passphrase

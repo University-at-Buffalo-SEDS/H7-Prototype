@@ -12,7 +12,7 @@
 #include "dac_out.h"
 #include "h7_app.h"
 #include "h7_config.h"
-#include "h7_e2e_key.h"
+#include "h7_e2e.h"
 #include "leds.h"
 #include "link_framing.h"
 #include "ota_stream.h"
@@ -215,12 +215,16 @@ static bool router_create(void)
         {.endpoint = SEDS_EP_H7_PROTOTYPE, .packet_handler = board_endpoint, .packed_handler = NULL, .user = NULL},
     };
 #if H7_ENABLE_ENCRYPTION
+    uint8_t key[32];
+    uint32_t key_id;
+    if (h7_e2e_load_key(key, &key_id) == H7_E2E_KEY_NONE) return false;
     (void)sedsnet_hardware_crypto_init();
-    (void)sedsnet_hardware_crypto_register_key(H7_E2E_KEY_ID, g_h7_e2e_key);
+    const SedsResult reg = sedsnet_hardware_crypto_register_key(key_id, key);
+    memset(key, 0, sizeof(key));
+    if (reg != SEDS_OK) return false;
     s_router = seds_router_new_ex(now_ms, NULL, locals, sizeof(locals) / sizeof(locals[0]),
-                                  SEDS_ROUTER_E2E_FORCE_ALL, H7_E2E_KEY_ID);
+                                  SEDS_ROUTER_E2E_FORCE_ALL, key_id);
 #else
-    (void)g_h7_e2e_key;
     s_router = seds_router_new(now_ms, NULL, locals, sizeof(locals) / sizeof(locals[0]));
 #endif
     if (s_router == NULL) return false;
@@ -242,6 +246,20 @@ static VOID telemetry_thread_entry(ULONG arg)
     (void)tx_mutex_get(&s_router_mutex, TX_WAIT_FOREVER);
     while (!router_create()) {
         (void)tx_mutex_put(&s_router_mutex);
+#if H7_ENABLE_ENCRYPTION
+        if (g_h7_e2e_key_source == H7_E2E_KEY_NONE) {
+            /* Encrypted build with no provisioned key (flight builds have no
+             * fallback): never talk in the clear. Keep the watchdog fed so the
+             * image is not rolled back; reflash with provisioning over LCRP
+             * (./build.py flash --provision-e2e ...). */
+            h7_log("no provisioned SEDSnet E2E key (provisioning status %lu): SEDSnet stays off",
+                   (unsigned long)g_h7_e2e_provision_status);
+            for (;;) {
+                g_telemetry_heartbeat++;
+                tx_thread_sleep(100);
+            }
+        }
+#endif
         h7_log("router create failed; retrying");
         tx_thread_sleep(500);
         (void)tx_mutex_get(&s_router_mutex, TX_WAIT_FOREVER);

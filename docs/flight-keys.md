@@ -1,182 +1,152 @@
-# Flight keys
+# Keys, signing and flight builds
 
-The repository has two development keys:
+The H7 uses LaunchCore 3.0's security model (LaunchCore `docs/security_model.md`,
+`docs/key_management.md`, `docs/provisioning.md`). There are three kinds of
+key material:
 
-| File | What it is | Compiled into | Also needed by |
+| What | Where | Secret? |
+|---|---|---|
+| Team signing key: Ed25519, signs images, bootloader bundles and provisioning records | `keys/seds-signing.lckey` in LaunchCore (the same file in every board repository), **encrypted** with Argon2id + ChaCha20-Poly1305 | The file is committed; the **passphrase** is the secret (team password manager, sealed backup) |
+| Team public key | `keys/seds-signing.pub` in LaunchCore, built into every signing bootloader | No |
+| A vehicle's SEDSnet E2E key (key id `0x48370001`) | A named secret inside the `.lckey`, for example `e2e-h7-prototype`. The flash tool sends it to the board in a signed **provisioning record**, which the bootloader stores in internal flash sector 6 (`0x080C0000`) | Yes |
+
+`config/dev_e2e.key` is the development E2E key. It is public (it's in the
+repository). Non-flight builds with `--encryption` compile it in, but only as
+a fallback for a board that has no provisioned key. Flight builds don't
+contain it at all. The old HMAC bootloader key (`config/dev_bootloader_signing.key`)
+is gone: LaunchCore 3.0 removed HMAC signatures.
+
+## Build modes
+
+| | Debug (`./build.py build`) | Release (`--release`) | Flight (`--flight`) |
 |---|---|---|---|
-| `config/dev_bootloader_signing.key` | HMAC-SHA256 key that signs bootloader-update bundles (`.lcbundle`) | the bootloader (it verifies bundles with it) | whoever builds bootloader bundles |
-| `config/dev_e2e.key` | SEDSnet end-to-end key (key id `0x48370001`) | the application, when built with `--encryption` | the host: `h7-ui --key-file`, the ground station |
+| Bootloader | **no-sign bench bootloader**: checks no signatures, runs signed and unsigned images | signing bootloader, trusts the team public key | signing bootloader, trusts the team public key |
+| Slot images, bundle | unsigned (labelled NO-SIGN) | signed with the team key | signed with the team key |
+| Passphrase needed | no | once per build (unless stored, below) | once per build (unless stored) |
+| E2E key (with `--encryption`) | provisioned key, else the dev key | provisioned key, else the dev key | **provisioned key only**; without one, SEDSnet stays off |
+| Override | `--sign` | `--no-sign` | always signed |
 
-Everyone with a copy of the repository has these keys. With them, anyone can
-sign a bootloader the board will accept, or read and inject SEDSnet traffic.
-They are for bench work only. A **flight build** uses keys kept outside the
-repository, and `build.py` refuses to make one with the development keys.
+A signing bootloader refuses unsigned images, bundles and provisioning
+records, on every path (recovery, OTA, boot). A board with a Debug bootloader
+runs everything, so Release and flight images can be tested on it. To move a
+board to signing, flash the bootloader stage of a Release or flight build:
+`./build.py flash --release`.
 
-## Generate the keys
+With signing on, LaunchCore's verify-at-boot also checks the whole slot
+(CRC-32 on the CRC unit, SHA-256 on the HASH peripheral, then the Ed25519
+signature) on every boot. If a confirmed slot fails the check, the bootloader
+marks it bad and boots the other one.
 
-```sh
-mkdir -p ~/h7-keys && chmod 700 ~/h7-keys
-./build.py keygen --output ~/h7-keys/signing.key
-./build.py keygen --output ~/h7-keys/e2e.key
-```
+## The passphrase
 
-`keygen` writes 32 random bytes as 64 hex digits, with mode 600. It never
-overwrites an existing file and refuses any path inside the repository. It
-prints only the path and a **fingerprint**: the first 16 hex digits of the
-SHA-256 of the key text. A fingerprint is safe to share. Record it with the
-vehicle's release notes so later builds can be matched to their key.
-
-LaunchCore's `tools/sign_bootloader.py keygen --output <file>` makes the same
-file format and works too.
-
-## Store the keys
-
-- Keep them outside the repository, for example in `~/h7-keys/`: mode 600 for
-  the files, 700 for the directory. `*.key` is git-ignored, except for the two
-  development keys, as a second line of defence.
-- Back them up offline, for example on an encrypted USB drive or in the team
-  password manager. If the signing key is lost, bootloaders can only be
-  replaced over SWD. If the E2E key is lost, the host can't talk to the board
-  until a new application is installed over ST-Link recovery.
-- The signing key is only needed on the machine that builds flight releases.
-  The E2E key is needed there, and on every host that talks to the board
-  (h7-ui, the ground station).
-- Never paste a key into an issue, chat, CI log or command line. Pass key
-  *paths*: `build.py` never prints key material.
-
-## Build a flight image
+A signed build asks for the passphrase once, at the end of the build
+(`tools/sign_release.py` signs both slot images and the bundle with one
+unlock). An unchanged rebuild does not sign again and doesn't ask. To avoid
+the prompt on your own machine, store the passphrase in the OS password store
+(macOS Keychain, Windows Credential Manager, Linux Secret Service):
 
 ```sh
-./build.py build --flight --encryption \
-    --signing-key ~/h7-keys/signing.key --key-file ~/h7-keys/e2e.key \
-    --app-version 1.3.0
+.venv/bin/python build/Release/_deps/sedslaunchcore-src/tools/launchcore_keys.py remember \
+    --key-file build/Release/_deps/sedslaunchcore-src/keys/seds-signing.lckey
 ```
 
-A flight build goes in `build/Flight`, a separate CMake cache. It is a Release
-build with `-DH7_FLIGHT_BUILD=ON`.
+`forget` removes it. For unattended builds, LaunchCore also reads
+`LAUNCHCORE_KEY_PASSPHRASE_FD` or `LAUNCHCORE_KEY_PASSPHRASE_FILE` (mode 600).
+Avoid `LAUNCHCORE_KEY_PASSPHRASE`: every process of the user can see it.
+Never commit a passphrase file (`*.passphrase` is git-ignored).
 
-### Checks before configuring
+The key tools need `cryptography`, `argon2-cffi` and `keyring`. They are in
+`tools/requirements.txt`, so `build.py` installs them into `.venv`, and
+LaunchCore's tools use that environment instead of making their own.
 
-`tools/flight_keys.py` runs these checks. Each failure stops the build, and the
-error message names the file but never shows its contents.
+## The vehicle's E2E key
 
-- `--signing-key` is given. With `--encryption`, `--key-file` is given too.
-- Each key is a regular file outside the repository. Symbolic links are
-  resolved first, so a link pointing into `config/` is refused.
-- On POSIX, each key is owned by you and is not accessible by group or others.
-  For example, mode 644 is refused with a `chmod 600` hint.
-- Each key holds exactly 64 hex digits and is not all 0x00 or all 0xFF.
-- Neither key is a development key, wherever it is stored. This is checked by
-  fingerprint, against the files in `config/` and against fingerprints pinned
-  in `tools/flight_keys.py`. A file named `dev_*.key` is also refused.
-- The signing key and the E2E key are different.
-- `--no-watchdog` is refused.
-- Without `--encryption`, the build continues with a warning that the link is
-  not end-to-end encrypted.
-
-### Checks in CMake
-
-`cmake/flight_keys.cmake`, with `H7_FLIGHT_BUILD=ON`, repeats the checks for
-the in-tree path and the development-key fingerprint. It also requires
-`CMAKE_BUILD_TYPE=Release`. These checks run even for a direct configure:
+Create the vehicle's secret once, inside the team key file. This changes
+`keys/seds-signing.lckey` in **LaunchCore**, so commit it there and move the
+pin:
 
 ```sh
-cmake -S . -B build/Flight -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake \
-    -DCMAKE_BUILD_TYPE=Release -DH7_FLIGHT_BUILD=ON -DH7_ENABLE_ENCRYPTION=ON \
-    -DH7_BOOTLOADER_SIGNING_KEY_FILE=$HOME/h7-keys/signing.key \
-    -DH7_ENCRYPTION_KEY_FILE=$HOME/h7-keys/e2e.key
+.venv/bin/python <LaunchCore>/tools/launchcore_keys.py add-secret \
+    --key-file <LaunchCore>/keys/seds-signing.lckey --name e2e-h7-prototype
 ```
 
-### Checks after the build
-
-`build.py flight_post_checks` confirms these points:
-
-- `CMakeCache.txt` has `H7_FLIGHT_BUILD=ON`, `CMAKE_BUILD_TYPE=Release` and
-  exactly the checked key paths.
-- No artifact contains a development key's bytes. The artifacts checked are
-  the bootloader `.bin`, both slot images and the bundle.
-- The bootloader bundle verifies with the flight signing key. This uses
-  LaunchCore's `sign_bootloader.py verify`, which prints only valid or invalid.
-
-The build then sets `build/Flight` to mode 700. **`build/Flight` contains the
-keys**: the generated key sources, and the binaries themselves. Treat it like
-the key files, and delete it with `./build.py clean --flight` when you no
-longer need it.
-
-### Install a flight build
+Hosts that talk to the board (h7-ui, the ground station) need the same key as
+a 64-hex-digit file:
 
 ```sh
-./build.py flash --flight --no-build                     # SWD bootloader + LCRP app
-./build.py ota --flight --port /dev/ttyACM0 --encrypt --key-file ~/h7-keys/e2e.key
+.venv/bin/python <LaunchCore>/tools/launchcore_keys.py export-secret \
+    --key-file <LaunchCore>/keys/seds-signing.lckey --name e2e-h7-prototype --output ~/h7-keys/e2e.key
+ui/target/release/h7-ui --encrypt --key-file ~/h7-keys/e2e.key
 ```
 
-## Rotation
+The exported file is plaintext (mode 600). Keep it outside every repository
+and off shared disks.
 
-### When to rotate
+## Build and flash a flight image
 
-Rotate both keys:
+```sh
+./build.py build --flight --encryption --app-version 1.3.0
+./build.py flash --flight --no-build --provision-e2e e2e-h7-prototype
+```
 
-- when a key file may have leaked;
-- when anyone who had a key leaves the team;
-- when a board left your control while at RDP level 0, because at that level
-  the signing key can be read out of internal flash over SWD (see
-  [flash-protection.md](flash-protection.md));
-- otherwise, once per season.
+The build goes in `build/Flight`, a separate CMake cache. It's a Release build
+with `-DH7_FLIGHT_BUILD=ON -DH7_SIGNING=ON`.
 
-### Signing key
+`flash` runs LaunchCore's `launchcore_flash.py` with these stages:
 
-The running bootloader verifies a bundle against the key compiled into
-**itself**. So rotating the signing key means installing a bootloader that
-contains the new key. There are two ways to do it.
+1. The bootloader goes over SWD.
+2. The slot-A image goes over LCRP. The tool first checks the image's
+   signature key against the bootloader's (from CAPS).
+3. A provisioning record goes to the bootloader. It holds `e2e-key` (the
+   named secret) and `e2e-key-id` (`0x48370001`), is signed with the team key,
+   and is bound to this MCU's UID. Its sequence number is one higher than the
+   board's current record.
+4. The tool checks the record's SHA-256 digest, then resets the board.
 
-1. **Over SWD (simplest; the board is on the bench).** Build with the new key,
-   then run `./build.py flash --flight --stage bootloader --no-build`. The new bootloader
-   carries the new key, and later bundles are signed with it.
-2. **Over the air.** You need a transition bundle: a bootloader built with the
-   *new* key, signed with the *old* key.
+To re-provision a board without reflashing it:
+`./build.py flash --flight --no-build --stage provision --provision-e2e <secret>`.
+Add `--dry-run` to any `flash` command to print every step without touching the
+board.
 
-   a. Build the new bootloader: run `./build.py build --flight ...` with
-      `--signing-key ~/h7-keys/signing-new.key` and a higher
-      `--bootloader-version`.
+### What build.py checks
 
-   b. Re-sign that bootloader with the old key, using LaunchCore's tools:
+Before configuring, `build.py` refuses:
 
-      ```sh
-      LC=build/Flight/_deps/sedslaunchcore-src
-      python3 $LC/tools/sign_bootloader.py sign --key-file ~/h7-keys/signing-old.key \
-          --bootloader build/Flight/H7-PrototypeBootloader.bin --max-size 0x20000 \
-          --output build/Flight/transition.sig
-      python3 $LC/tools/mkbundle.py --bootloader build/Flight/H7-PrototypeBootloader.bin \
-          --bootloader-version <N> --bootloader-signature build/Flight/transition.sig \
-          --output build/Flight/transition.lcbundle
-      python3 $LC/tools/sign_bootloader.py verify --key-file ~/h7-keys/signing-old.key \
-          --bundle build/Flight/transition.lcbundle
-      ```
+- `--no-sign`, because a flight bootloader is always a signing one;
+- `--key-file`, because flight images carry no E2E key;
+- `--no-watchdog`;
+- `--test-crash-after-ms`.
 
-   c. Package it with `tools/mkpackage.py --bootloader-bundle
-      build/Flight/transition.lcbundle`, and send it as a bootloader OTA.
+CMake refuses `H7_FLIGHT_BUILD=ON` together with `H7_SIGNING=OFF`.
 
-   d. After the update, run the bring-up step for bootloader self-update
-      ([bringup.md](bringup.md)) again. Then destroy the old key.
+After the build, `build.py`:
 
-### E2E key
+- confirms the cache holds `H7_FLIGHT_BUILD=ON`, `H7_SIGNING=ON` and
+  `CMAKE_BUILD_TYPE=Release`;
+- runs `launchcore_sign.py verify` on both slot images and the bundle,
+  against the trusted public keys;
+- scans the bootloader, both images and the bundle for the bytes of
+  `config/dev_e2e.key`.
 
-The application and the host must change together. The whole stack is updated
-at once, so no mixed-key operation is needed.
+`flash --flight --encryption` refuses to run without `--provision-e2e` (or a
+`--provision-entry e2e-key=...`).
 
-1. Build the application with the new `--key-file`.
-2. Send it over OTA in a session that still uses the **old** key:
-   `--key-file ~/h7-keys/e2e-old.key`.
-3. After the reset, switch h7-ui and the ground station to the new key.
+An encrypted flight image on a board with no provisioned key keeps SEDSnet
+off. The rest of the application runs, and the watchdog stays fed, so the
+image isn't rolled back. `g_h7_e2e_key_source` reads 0, and
+`g_h7_e2e_provision_status` holds the lookup result. Provision the board over
+LCRP to fix it.
 
-The new image confirms itself through the 10 s fallback even while the host
-still holds the old key. Have the new key ready on the host before sending
-the update. LCRP recovery over the ST-Link (`./build.py flash --stage app`)
-doesn't depend on any key, so it always works as a way back.
+## Other keys, rotation, revocation
 
-## Decisions for Rylan
-
-- Should a flight build **require** `--encryption`? It currently only warns.
-- One key pair per vehicle, or one per board? Per-board keys limit the damage
-  if one board is read out at RDP 0, but every board then needs its own build.
-- Where does the offline backup live, and who holds the copies?
+- `--signing-key <file.lckey>` signs with another key file, and
+  `--public-key <file.pub>` (repeatable, newest first, up to four) sets the
+  keys the signing bootloader trusts. Both default to LaunchCore's team key.
+  The build fails if the signatures don't verify with the trusted keys.
+- Rotating or revoking the team key is a team-wide procedure. The new key ships
+  in a transition bootloader that trusts both keys. See LaunchCore
+  `docs/key_management.md`.
+- A lost board exposes no signing key, because boards hold only the public
+  key. Its E2E key is in the provisioning record, which RDP protects; see
+  [flash-protection.md](flash-protection.md). Rotate that vehicle's secret if
+  the board was not at RDP 1.

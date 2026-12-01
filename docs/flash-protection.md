@@ -17,16 +17,19 @@ anything marked *verify* against RM0468 and the board itself before applying.
 | Risk | Option byte that addresses it |
 |---|---|
 | A firmware bug or a wrong tool invocation erases or overwrites the bootloader in sector 0 | WRP (write protection) on sector 0 |
-| Someone with an ST-Link reads the bootloader. It holds the HMAC key that signs bootloader updates ([flight-keys.md](flight-keys.md)) | RDP level 1 or 2 |
+| Someone with an ST-Link reads the vehicle's SEDSnet E2E key from the provisioning record (sector 6). The bootloader holds only the team's Ed25519 *public* key, which is not secret ([flight-keys.md](flight-keys.md)) | RDP level 1 or 2 (an RDP 1 → 0 regression mass-erases internal flash, provisioning record included) |
 | A sagging supply corrupts a flash write or executes garbage. The HyperFlash S26HL512T and the HyperRAM IS66WVH64M8DBLL are 3 V parts (2.7 V minimum) | BOR level |
 
 ### What RDP does not protect
 
-RDP covers internal flash only. The application, **including the SEDSnet E2E
-key compiled into it**, executes from the external HyperFlash. Anyone can read
-that chip directly. Assume a debugger can also read it through the memory-mapped
-OCTOSPI window, even at RDP 1 (*verify*). Two ways to protect the E2E key are
-listed under future work: OTFDEC, or a per-board key kept in internal flash.
+RDP covers internal flash only. The application executes from the external
+HyperFlash, which anyone can read directly. Assume a debugger can also read it
+through the memory-mapped OCTOSPI window, even at RDP 1 (*verify*). Since
+LaunchCore 3.0 a flight image carries no key: the SEDSnet E2E key is in the
+provisioning record in internal flash (sector 6), which RDP does cover. A
+non-flight image still carries the development E2E key as a fallback; that key
+is public anyway (it is in the repository). Once the application has loaded
+the key it lives in RAM, so a debugger attached at RDP 0 can still read it.
 
 ## Option bytes on the STM32H735
 
@@ -47,7 +50,7 @@ Decode the output with `./build.py protect --decode OPTSR=0x... WPSN=0x...`.
 | | `SECURITY[21]` | Secure access mode (root secure services) | Keep clear. It changes the boot flow and is hard to undo. |
 | | `NRST_STOP/STBY_D1`, `FZ_IWDG_*`, `IO_HSLV`, `ST_RAM_SIZE` | Low-power reset behaviour, watchdog freeze in low power, I/O speed, ST RAM size | Keep the factory values |
 | `FLASH_WPSN_CUR1` 0x52002038 | `WRPSN[7:0]` | Bit n = 0 write-protects sector n | Clear bit 0 only, so sector 0 holds the bootloader and nothing else is protected (D1). Sectors 1–5 (metadata, persistent store, bootloader staging) must stay writable. |
-| `FLASH_PRAR_CUR1` 0x52002028 | PCROP area, `DMEP[31]` | Execute-only area; with DMEP=1 it is erased on RDP regression | Keep disabled. The signing key is *data* that the bootloader reads, so it cannot live in an execute-only area. |
+| `FLASH_PRAR_CUR1` 0x52002028 | PCROP area, `DMEP[31]` | Execute-only area; with DMEP=1 it is erased on RDP regression | Keep disabled. The provisioning record is *data* that the bootloader and the application read, so it cannot live in an execute-only area. |
 | `FLASH_SCAR_CUR1` 0x52002030 | Secure area, `DMES[31]` | Secure-user area used with SECURITY | Keep disabled |
 | `FLASH_BOOT_CUR` 0x52002040 | `BOOT_ADD0/1` | Boot addresses for BOOT0 = 0 and BOOT0 = 1 | Keep the defaults (0x0800, 0x1FF0) |
 
@@ -150,8 +153,8 @@ to slot A. The ST-Link cannot program the HyperFlash itself.
 - **D4.** Which BOR level? Proposed: 3 (about 2.7 V), the memories' minimum
   supply. Measure the 3V3 rail's worst-case droop on the first board first,
   under USB-only power and under load transients.
-- **D5.** The E2E key sits in the HyperFlash application, where RDP does not
-  protect it. Accept this, or plan one of the options under future work?
+- **D5.** Resolved by LaunchCore 3.0: flight images carry no E2E key; each
+  vehicle's key is provisioned into sector 6, which RDP protects.
 - **D6.** Should the firmware refuse bootloader-bundle OTA while sector 0 is
   write-protected? Proposed: yes, together with D1.
 
@@ -161,9 +164,8 @@ to slot A. The ST-Link cannot program the HyperFlash itself.
   itself protected by RDP, would load the OTFDEC keys, and the application
   image in HyperFlash would be stored encrypted. That protects the application
   and the E2E key at rest.
-- **Per-board E2E key in internal flash.** Provision each board's key into
-  its persistent store at manufacturing, instead of compiling the key into the
-  shared image.
-- **Asymmetric bootloader signatures** (Ed25519 or P-256), so a board read out
-  at level 0 doesn't reveal a key that can sign for other boards. See
-  LaunchCore `docs/security_model.md`.
+- Done in LaunchCore 3.0: each vehicle's E2E key is provisioned into internal
+  flash (sector 6) at flash time instead of compiled into the shared image,
+  and images, bundles and provisioning records carry Ed25519 signatures, so a
+  board read out at level 0 reveals no key that can sign for other boards
+  ([flight-keys.md](flight-keys.md), LaunchCore `docs/security_model.md`).
