@@ -74,7 +74,7 @@ between the two.
 
 ## LaunchCore version
 
-`cmake/launchcore_h7.cmake` pins LaunchCore to `dev` @ `4d11fbd` (3.0.0):
+`cmake/launchcore_h7.cmake` pins LaunchCore to `dev` @ `5fc15d9` (3.0.0):
 
 - Ed25519-signed images, bundles and provisioning records;
 - a provisioning record in internal flash sector 6;
