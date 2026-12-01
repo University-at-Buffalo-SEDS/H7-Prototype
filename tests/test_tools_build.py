@@ -1,4 +1,5 @@
 import io
+import re
 import subprocess
 import sys
 import tempfile
@@ -199,13 +200,32 @@ class ProgrammerTests(unittest.TestCase):
 
 class CommandTests(unittest.TestCase):
     def test_recover_command(self):
-        cmd = build.recover_command("/dev/cu.x", Path("/b/a.img"), 30, [CLI, "-c", "port=SWD", "-rst"])
-        self.assertEqual(cmd[:4], [sys.executable, str(REPO_ROOT / "tools" / "launchcore_recover.py"),
-                                   "/dev/cu.x", "/b/a.img"])
-        self.assertIn("--wait-for-bootloader", cmd)
-        self.assertEqual(cmd[cmd.index("--wait-for-bootloader") + 1], "30")
-        self.assertEqual(cmd[cmd.index("--reset-command") + 1], f"{CLI} -c port=SWD -rst")
-        self.assertNotIn("--reset-command", build.recover_command("/dev/cu.x", Path("/a"), 5))
+        script = Path("/b/_deps/sedslaunchcore-src/tools/launchcore_recover.py")
+        cmd = build.recover_command(script, "/dev/cu.x", Path("/b/a.img"), SLOT_A, 30,
+                                    [CLI, "-c", "port=SWD", "-rst"])
+        self.assertEqual(cmd, [sys.executable, str(script), "/dev/cu.x", "/b/a.img",
+                               "--slot-base", "0x90040000", "--baud", "115200",
+                               "--wait-for-bootloader", "30",
+                               "--reset-command", f"{CLI} -c port=SWD -rst"])
+        self.assertNotIn("--reset-command", build.recover_command(script, "/dev/cu.x", Path("/a"), SLOT_A, 5))
+
+    @unittest.skipIf(LAUNCHCORE is None, "LaunchCore tools not found")
+    def test_recover_flags_exist_upstream(self):
+        upstream = (LAUNCHCORE / "tools" / "launchcore_recover.py").read_text(encoding="utf-8")
+        cmd = build.recover_command(Path("/s"), "/dev/x", Path("/i"), SLOT_A, 5, [CLI, "-rst"])
+        for flag in (arg for arg in cmd if arg.startswith("--")):
+            self.assertIn(f'"{flag}"', upstream)
+
+    def test_recover_script_requires_configured_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for config, hint in (("Debug", "./build.py build first"),
+                                 ("Release", "./build.py build --release first")):
+                with self.assertRaisesRegex(build.FriendlyError, re.escape(hint)):
+                    build.launchcore_recover_script(Path(tmp, config))
+            script = Path(tmp, "Release", "_deps", "sedslaunchcore-src", "tools", "launchcore_recover.py")
+            script.parent.mkdir(parents=True)
+            script.touch()
+            self.assertEqual(build.launchcore_recover_script(Path(tmp, "Release")), script)
 
     def test_ota_test_package_commands(self):
         self.assertEqual(build.ota_command(Path("/ui/h7-ui"), "/dev/cu.usb", Path("/b/H7.h7fw"), True, Path("/k")),
@@ -237,13 +257,17 @@ class CommandTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             image = make_image(Path(tmp), SLOT_A)
             image.rename(Path(tmp, build.SLOT_A_IMAGE))
+            script = Path(tmp, "_deps", "sedslaunchcore-src", "tools", "launchcore_recover.py")
+            script.parent.mkdir(parents=True)
+            script.touch()
             ran = []
             with mock.patch.object(build, "pyserial_available", return_value=True), \
                     mock.patch.object(build, "run", lambda ui, cmd, **kw: ran.append(cmd)), \
                     redirect_stdout(io.StringIO()):
                 build.flash_app(QUIET, Path(tmp), layout, "/dev/cu.st", CLI, "port=SWD", 30, False)
                 build.flash_app(QUIET, Path(tmp), layout, "/dev/cu.st", None, "port=SWD", 12, False)
-            self.assertEqual(ran[0][2:4], ["/dev/cu.st", str(Path(tmp, build.SLOT_A_IMAGE))])
+            self.assertEqual(ran[0][1:6], [str(script), "/dev/cu.st", str(Path(tmp, build.SLOT_A_IMAGE)),
+                                           "--slot-base", f"0x{layout.slot_a_base:08X}"])
             self.assertIn(f"{CLI} -c port=SWD -rst", ran[0])
             self.assertNotIn("--reset-command", ran[1])
             make_image(Path(tmp), SLOT_B).rename(Path(tmp, build.SLOT_A_IMAGE))

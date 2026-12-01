@@ -1,4 +1,5 @@
 """Memory map sanity (Bootloader/board_config.h) and bootloader clock tree vs the IOC."""
+import glob
 import os
 import re
 import unittest
@@ -59,30 +60,52 @@ class BoardLayout(unittest.TestCase):
         self.assertEqual(b["BOARD_FLASH_WRITE_ALIGNMENT"] % b["BOARD_HYPERFLASH_ECC_UNIT_BYTES"], 0)
 
 
+def launchcore_clock_header():
+    """LaunchCore's stm32h7_clock.h from a configured build dir (None if not fetched)."""
+    for cand in sorted(glob.glob(os.path.join(
+            ROOT, "build/*/_deps/sedslaunchcore-src/bootloader/include/launchcore/drivers/stm32h7_clock.h"))):
+        return open(cand).read()
+    return None
+
+
 class ClockTree(unittest.TestCase):
-    """The bootloader programs the clock tree the app's SystemClock_Config() expects to find."""
+    """The bootloader programs the clock tree the app's SystemClock_Config() expects to find.
+
+    Bootloader/board_port.c uses LaunchCore's LAUNCHCORE_STM32H7_CLOCK_H7_PROTOTYPE,
+    so its values are compared with the IOC."""
+
+    def test_board_port_uses_h7_prototype_clock(self):
+        src = open(os.path.join(ROOT, "Bootloader/board_port.c")).read()
+        self.assertIn("LAUNCHCORE_STM32H7_CLOCK_H7_PROTOTYPE", src)
+        self.assertIn("launchcore_stm32h7_clock_init", src)
 
     def test_bootloader_matches_ioc(self):
+        hdr = launchcore_clock_header()
+        if hdr is None:
+            self.skipTest("LaunchCore not fetched yet (run ./build.py build)")
         ioc = {}
         for line in open(os.path.join(ROOT, "H7-Prototype.ioc")):
             if "=" in line:
                 k, v = line.strip().split("=", 1)
                 ioc[k] = v
-        src = open(os.path.join(ROOT, "Bootloader/platform.c")).read()
-        def val(field):
-            m = re.search(r"osc\.PLL\." + field + r"\s*=\s*(\d+);", src)
+        start = hdr.index("#define LAUNCHCORE_STM32H7_CLOCK_H7_PROTOTYPE")
+        macro = hdr[start:hdr.index("}", start)]
+        def field(name):
+            m = re.search(r"\." + name + r"\s*=\s*([A-Za-z0-9_]+?)u?\s*,", macro)
+            self.assertIsNotNone(m, name)
             return m.group(1)
-        self.assertEqual(val("PLLM"), ioc["RCC.DIVM1"])
-        self.assertEqual(val("PLLN"), ioc["RCC.DIVN1"])
-        self.assertEqual(val("PLLP"), ioc["RCC.DIVP1"])
-        self.assertEqual(val("PLLQ"), ioc["RCC.DIVQ1"])
-        self.assertEqual(val("PLLR"), ioc["RCC.DIVR1"])
-        for name, key in (("AHBCLKDivider", "RCC.HPRE"), ("APB3CLKDivider", "RCC.D1PPRE"),
-                          ("APB1CLKDivider", "RCC.D2PPRE1"), ("APB2CLKDivider", "RCC.D2PPRE2"),
-                          ("APB4CLKDivider", "RCC.D3PPRE")):
-            self.assertRegex(src, r"clk\." + name + r"\s*=\s*" + ioc[key] + ";")
-        self.assertIn("PWR_DIRECT_SMPS_SUPPLY", src)
-        self.assertIn("PWR_REGULATOR_VOLTAGE_SCALE0", src)
+        self.assertEqual(field("pllm"), ioc["RCC.DIVM1"])
+        self.assertEqual(field("plln"), ioc["RCC.DIVN1"])
+        self.assertEqual(field("pllp"), ioc["RCC.DIVP1"])
+        self.assertEqual(field("pllq"), ioc["RCC.DIVQ1"])
+        self.assertEqual(field("pllr"), ioc["RCC.DIVR1"])
+        for name, key in (("ahb_div", "RCC.HPRE"), ("apb3_div", "RCC.D1PPRE"),
+                          ("apb1_div", "RCC.D2PPRE1"), ("apb2_div", "RCC.D2PPRE2"),
+                          ("apb4_div", "RCC.D3PPRE")):
+            self.assertEqual(field(name), ioc[key], name)
+        self.assertEqual(field("supply"), "PWR_DIRECT_SMPS_SUPPLY")
+        self.assertEqual(field("voltage_scale"), "PWR_REGULATOR_VOLTAGE_SCALE0")
+        self.assertEqual(field("hse_state"), "RCC_HSE_BYPASS")
         self.assertEqual(ioc["RCC.PWR_Regulator_Voltage_Scale"], "PWR_REGULATOR_VOLTAGE_SCALE0")
 
 

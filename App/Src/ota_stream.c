@@ -12,7 +12,7 @@
 #include "ota_stream.h"
 
 #include "board_config.h"
-#include "board_platform.h"
+#include "h7_boot_info.h"
 #include "h7_app.h"
 #include "h7_storage.h"
 #include "h7_telemetry.h"
@@ -69,32 +69,20 @@ static launchcore_slot_id_t running_slot(void)
     return h7_active_slot() ? LAUNCHCORE_SLOT_B : LAUNCHCORE_SLOT_A;
 }
 
-/* The slot launchcore_update_begin() will write (mirrors update_begin.c). */
-static launchcore_slot_id_t launchcore_target(const launchcore_metadata_t *md)
-{
-    const launchcore_slot_id_t active = launchcore_slot_id_is_valid((launchcore_slot_id_t)md->active_slot)
-                                            ? (launchcore_slot_id_t)md->active_slot
-                                            : (launchcore_slot_id_t)md->confirmed_slot;
-    return active == LAUNCHCORE_SLOT_A ? LAUNCHCORE_SLOT_B : LAUNCHCORE_SLOT_A;
-}
-
 static uint32_t slot_base(launchcore_slot_id_t s)
 {
     return s == LAUNCHCORE_SLOT_B ? BOARD_SLOT_B_BASE : BOARD_SLOT_A_BASE;
 }
 
+/* The slot launchcore_update_begin() will write: never the running slot, and
+ * none at all while the running image is an unconfirmed trial with a confirmed
+ * fallback (h7_app confirms a healthy image after 10 s). The running-slot check
+ * uses where the CPU actually executes (VTOR), not only the metadata. */
 static launchcore_slot_id_t safe_target(void)
 {
     launchcore_metadata_t md;
-    (void)launchcore_metadata_read_latest(&md);
-    launchcore_slot_id_t t = launchcore_target(&md);
-    if (t == running_slot() && md.pending_slot == (uint8_t)running_slot()) {
-        /* Running a still-pending image (e.g. straight after recovery): it is
-         * evidently healthy, so confirm it before targeting the other slot. */
-        (void)launchcore_confirm_boot();
-        (void)launchcore_metadata_read_latest(&md);
-        t = launchcore_target(&md);
-    }
+    if (launchcore_metadata_read_latest(&md) != LAUNCHCORE_METADATA_OK) return LAUNCHCORE_SLOT_NONE;
+    const launchcore_slot_id_t t = launchcore_metadata_update_target(&md);
     return t == running_slot() ? LAUNCHCORE_SLOT_NONE : t;
 }
 
@@ -116,8 +104,7 @@ static void respond(uint8_t op, uint8_t status)
     r[13] = t == LAUNCHCORE_SLOT_A ? 0u : t == LAUNCHCORE_SLOT_B ? 1u : 0xFFu;
     put_u32(r + 16, t == LAUNCHCORE_SLOT_NONE ? 0u : slot_base(t));
     put_u32(r + 20, h7_app_version_packed());
-    const board_boot_mailbox_t *mb = BOARD_BOOT_MAILBOX;
-    put_u32(r + 24, mb->magic == BOARD_BOOT_MAILBOX_MAGIC ? mb->bootloader_version : 0u);
+    put_u32(r + 24, h7_boot_bootloader_version());
     if (s_stream_open) (void)seds_router_send_p2p_stream(s_router, s_stream, r, sizeof(r));
 }
 

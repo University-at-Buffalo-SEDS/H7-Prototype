@@ -23,7 +23,7 @@
  * Metadata and the persistent store live in internal flash, so the running
  * application never has to program the HyperFlash bank it executes from,
  * except for the inactive A/B slot, which it does from ITCM in short
- * critical sections (App/Src/hyperflash_app.c).
+ * critical sections (LaunchCore XIP flash writer, App/Src/h7_storage_driver.c).
  */
 #define LAUNCHCORE_STM32_FAMILY "STM32H7"
 #define LAUNCHCORE_INTERNAL_FLASH_BASE 0x08000000u

@@ -7,6 +7,11 @@
 
 #define H7_PERSIST_KEY_CONFIG 0x48374346u /* "H7CF" */
 
+/* Register LaunchCore's routed storage driver (App/Src/h7_storage_driver.c). */
+bool h7_storage_driver_register(void);
+/* Arm HyperFlash writes from the bootloader's probe results; false when the
+ * bootloader did not report a working HyperFlash (OTA then fails cleanly). */
+bool h7_storage_flash_init(void);
 void h7_storage_init(void);
 void h7_storage_lock(void);
 void h7_storage_unlock(void);

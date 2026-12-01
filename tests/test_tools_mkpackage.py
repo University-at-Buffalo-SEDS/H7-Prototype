@@ -7,10 +7,10 @@ import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from test_tools_support import LAUNCHCORE, SLOT_A, SLOT_B, make_image
+from test_tools_support import LAUNCHCORE, SLOT_A, SLOT_B, make_bundle, make_image
 
+import lc_formats
 import mkpackage
-import sign_bootloader
 
 
 @unittest.skipIf(LAUNCHCORE is None, "LaunchCore tools not found")
@@ -20,12 +20,9 @@ class PackageTests(unittest.TestCase):
         self.dir = Path(self.tmp.name)
         self.a = make_image(self.dir, SLOT_A, "1.2.3", 4000, "a")
         self.b = make_image(self.dir, SLOT_B, "1.2.3", 4100, "b")
-        key = self.dir / "k.key"
-        key.write_text("ab" * 32)
         boot = self.dir / "boot.bin"
         boot.write_bytes(bytes(range(256)) * 8)
-        self.bundle = self.dir / "bootloader.lcbundle"
-        sign_bootloader.sign(LAUNCHCORE, boot, 2, key, self.bundle)
+        self.bundle = make_bundle(self.dir, boot, 2)
         self.out = self.dir / "H7-Prototype.h7fw"
 
     def tearDown(self):
@@ -98,6 +95,52 @@ class PackageTests(unittest.TestCase):
     def test_slot_bases_from_board_config(self):
         self.assertEqual(mkpackage.slot_bases(), {"A": 0x90040000, "B": 0x91040000})
         self.assertEqual(mkpackage.slot_bases(self.dir / "missing.h"), mkpackage.DEFAULT_SLOT_BASE)
+
+
+@unittest.skipIf(LAUNCHCORE is None, "LaunchCore tools not found")
+class FormatTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_image_header(self):
+        image = make_image(self.dir, SLOT_A, "4.5.6").read_bytes()
+        header = lc_formats.parse_image_header(image)
+        self.assertEqual((header.version, header.slot_base_addr), ("4.5.6", SLOT_A))
+        bad = bytearray(image)
+        bad[-1] ^= 1
+        with self.assertRaisesRegex(lc_formats.FormatError, "CRC32"):
+            lc_formats.parse_image_header(bytes(bad))
+        self.assertEqual(lc_formats.parse_image_header(bytes(bad), verify_payload=False).version, "4.5.6")
+        bad = bytearray(image)
+        bad[0] ^= 1
+        with self.assertRaisesRegex(lc_formats.FormatError, "not a LaunchCore image"):
+            lc_formats.parse_image_header(bytes(bad))
+        bad = bytearray(image)
+        bad[8] ^= 1
+        with self.assertRaisesRegex(lc_formats.FormatError, "header CRC"):
+            lc_formats.parse_image_header(bytes(bad))
+        with self.assertRaisesRegex(lc_formats.FormatError, "length"):
+            lc_formats.parse_image_header(image + b"\0")
+
+    def test_bundle_header(self):
+        boot = self.dir / "boot.bin"
+        boot.write_bytes(bytes(range(256)) * 4)
+        data = make_bundle(self.dir, boot, 7).read_bytes()
+        header = lc_formats.parse_bundle_header(data)
+        self.assertEqual((header["bootloader_version"], header["bootloader_size"],
+                          header["bootloader_signature_size"], header["app_size"]), (7, 1024, 32, 0))
+        bad = bytearray(data)
+        bad[20] ^= 1
+        with self.assertRaisesRegex(lc_formats.FormatError, "CRC"):
+            lc_formats.parse_bundle_header(bytes(bad))
+        with self.assertRaisesRegex(lc_formats.FormatError, "total_size"):
+            lc_formats.parse_bundle_header(data + b"\0")
+        with self.assertRaisesRegex(lc_formats.FormatError, "shorter"):
+            lc_formats.parse_bundle_header(data[:16])
 
 
 if __name__ == "__main__":

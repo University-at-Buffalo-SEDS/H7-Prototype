@@ -26,8 +26,7 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from launchcore_recover import RecoveryError, parse_image_header  # noqa: E402
-from sign_bootloader import SignError, parse_bundle_header  # noqa: E402
+from lc_formats import FormatError, parse_bundle_header, parse_image_header  # noqa: E402
 
 FORMAT = 1
 BOARD = "H7-Prototype"
@@ -69,7 +68,7 @@ def parse_version(text: str) -> tuple[int, int, int]:
 def check_image(data: bytes, slot: str, base: int, version: tuple[int, int, int]) -> None:
     try:
         header = parse_image_header(data)
-    except RecoveryError as error:
+    except FormatError as error:
         raise PackageError(f"slot {slot} image: {error}") from error
     if header.slot_base_addr != base:
         raise PackageError(
@@ -83,7 +82,7 @@ def check_image(data: bytes, slot: str, base: int, version: tuple[int, int, int]
 def check_bundle(data: bytes, bootloader_version: int) -> None:
     try:
         header = parse_bundle_header(data)
-    except SignError as error:
+    except FormatError as error:
         raise PackageError(f"bootloader bundle: {error}") from error
     if header["bootloader_size"] == 0 or header["bootloader_signature_size"] == 0:
         raise PackageError("bootloader bundle carries no signed bootloader")

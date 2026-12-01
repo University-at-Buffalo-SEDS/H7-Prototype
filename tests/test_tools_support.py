@@ -3,18 +3,15 @@
 - locate the LaunchCore tools (build/*/_deps/sedslaunchcore-src, else the
   sibling SEDSLauchCore checkout),
 - build synthetic slot images with LaunchCore's mkimage.py,
-- FakeBootloader: an in-memory serial device implementing the bootloader side
-  of the LCRP recovery protocol with the H7 rules.
+- build bootloader-only bundles with LaunchCore's mkbundle.py.
 """
 
 from __future__ import annotations
 
-import binascii
 import importlib.util
 import struct
 import subprocess
 import sys
-import zlib
 from pathlib import Path
 from typing import Optional
 
@@ -70,126 +67,15 @@ def load_build_module():
     return module
 
 
-# ---------------------------------------------------------------------------
-# Fake bootloader
-# ---------------------------------------------------------------------------
-
-MAGIC = 0x5052434C
-OK, ERR_COMMAND, ERR_ARG, ERR_STORAGE, ERR_BAD_STATE, ERR_BAD_IMAGE, ERR_NO_SPACE = range(7)
-
-
-class FakeBootloader:
-    """Serial-like object (write/read/reset_input_buffer) speaking LCRP."""
-
-    def __init__(self, slot_size: int = 0x01000000, ignore_infos: int = 0,
-                 noise: bytes = b"", silent: bool = False):
-        self.slot_size = slot_size
-        self.ignore_infos = ignore_infos  # INFO frames dropped before "reset"
-        self.noise = noise                # junk emitted before each response
-        self.silent = silent
-        self.timeout = 0.01
-        self.rx = bytearray()
-        self.tx = bytearray()
-        self.install_active = False
-        self.declared = 0
-        self.expected = 0
-        self.flash = bytearray()
-        self.installed: Optional[bytes] = None
-        self.reset_count = 0
-        self.frames: list[tuple[int, int, int]] = []  # (opcode, offset, length)
-        self.data_lengths: list[int] = []
-
-    # serial API
-    def write(self, data: bytes) -> int:
-        self.rx.extend(data)
-        self._process()
-        return len(data)
-
-    def read(self, n: int = 1) -> bytes:
-        out = bytes(self.tx[:n])
-        del self.tx[:n]
-        return out
-
-    def reset_input_buffer(self) -> None:
-        self.tx.clear()
-
-    # bootloader side
-    def _respond(self, opcode: int, status: int) -> None:
-        payload = struct.pack("<II", self.expected, self.slot_size)
-        prefix = struct.pack("<IBBHI", MAGIC, 1, opcode | 0x80, len(payload), status)
-        crc = binascii.crc32(payload, binascii.crc32(prefix)) & 0xFFFFFFFF
-        self.tx.extend(self.noise + prefix + struct.pack("<I", crc) + payload)
-
-    def _process(self) -> None:
-        while True:
-            start = self.rx.find(struct.pack("<I", MAGIC))
-            if start < 0:
-                del self.rx[:-3]
-                return
-            del self.rx[:start]
-            if len(self.rx) < 16:
-                return
-            _, version, opcode, length, offset, crc = struct.unpack_from("<IBBHII", self.rx)
-            if length > 256:
-                del self.rx[:4]
-                continue
-            if len(self.rx) < 16 + length:
-                return
-            payload = bytes(self.rx[16:16 + length])
-            prefix = bytes(self.rx[:12])
-            del self.rx[:16 + length]
-            if version != 1 or binascii.crc32(payload, binascii.crc32(prefix)) & 0xFFFFFFFF != crc:
-                continue
-            self.frames.append((opcode, offset, length))
-            self._handle(opcode, offset, payload)
-
-    def _handle(self, opcode: int, offset: int, payload: bytes) -> None:
-        if self.silent:
-            return
-        if opcode == 1 and self.ignore_infos > 0:
-            self.ignore_infos -= 1
-            return
-        status = ERR_COMMAND
-        if opcode == 1:
-            status = OK if not payload else ERR_ARG
-        elif opcode == 2:
-            if payload:
-                status = ERR_ARG
-            elif offset == 0 or offset > self.slot_size:
-                status = ERR_NO_SPACE
-            else:
-                status, self.install_active, self.declared, self.expected = OK, True, offset, 0
-                self.flash = bytearray()
-        elif opcode == 3:
-            n = len(payload)
-            final = offset + n == self.declared
-            if (not self.install_active or offset != self.expected or n == 0 or n > 256 or
-                    offset % 16 or offset + n > self.declared or (not final and n % 16)):
-                status = ERR_BAD_STATE
-            else:
-                self.data_lengths.append(n)
-                self.flash.extend(payload)
-                self.expected += n
-                status = OK
-        elif opcode == 4:
-            if not self.install_active or self.expected != self.declared:
-                status = ERR_BAD_STATE
-            else:
-                status = OK if self._valid_slot_a(bytes(self.flash)) else ERR_BAD_IMAGE
-                if status == OK:
-                    self.installed = bytes(self.flash)
-                    self.install_active = False
-                    self.reset_count += 1
-        elif opcode == 5:
-            status = OK if self.install_active and not payload else ERR_BAD_STATE
-            self.install_active = False
-        elif opcode == 6:
-            status = OK
-            self.reset_count += 1
-        self._respond(opcode, status)
-
-    @staticmethod
-    def _valid_slot_a(image: bytes) -> bool:
-        fields = struct.unpack_from("<IHHII32sIIIIIIIIIIII64sI", image)
-        header_size, size, crc, slot = fields[2], fields[3], fields[4], fields[11]
-        return slot == SLOT_A and zlib.crc32(image[header_size:header_size + size]) & 0xFFFFFFFF == crc
+def make_bundle(tmp: Path, bootloader: Path, version: int, name: str = "bootloader") -> Path:
+    """Bootloader-only bundle via LaunchCore's mkbundle.py (dummy 32-byte signature)."""
+    if LAUNCHCORE is None:
+        raise RuntimeError("LaunchCore tools not found")
+    signature = tmp / f"{name}.sig"
+    signature.write_bytes(bytes(range(32)))
+    out = tmp / f"{name}.lcbundle"
+    subprocess.run([sys.executable, str(LAUNCHCORE / "tools" / "mkbundle.py"),
+                    "--bootloader", str(bootloader), "--bootloader-version", str(version),
+                    "--bootloader-signature", str(signature), "--output", str(out)],
+                   check=True, stdout=subprocess.DEVNULL)
+    return out

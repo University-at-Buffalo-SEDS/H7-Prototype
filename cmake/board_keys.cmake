@@ -1,4 +1,4 @@
-# Turns the 64-hex-char key files into C headers in the build tree.
+# Turns the SEDSnet E2E key file into a C header in the build tree.
 # The dev keys in config/ are for bench testing only; supply your own with
 # -DH7_BOOTLOADER_SIGNING_KEY_FILE=... / -DH7_ENCRYPTION_KEY_FILE=...
 set(H7_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
@@ -28,8 +28,7 @@ function(h7_key_header key_file symbol header)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${key_file}")
 endfunction()
 
-h7_key_header("${H7_BOOTLOADER_SIGNING_KEY_FILE}" g_bootloader_signing_key bootloader_signing_key.h)
 h7_key_header("${H7_ENCRYPTION_KEY_FILE}" g_h7_e2e_key h7_e2e_key.h)
-if(H7_BOOTLOADER_SIGNING_KEY_FILE STREQUAL "${CMAKE_SOURCE_DIR}/config/dev_bootloader_signing.key")
-    message(WARNING "Bootloader updates are signed with the in-repo DEV key (config/dev_bootloader_signing.key). Anyone with this repository can sign a bootloader for this board.")
-endif()
+# The bootloader signing key is compiled in by LaunchCore's
+# launchcore_add_bootloader_signing_key() (cmake/launchcore_h7.cmake), which
+# also warns while it is the in-repo dev key.

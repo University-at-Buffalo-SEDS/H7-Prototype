@@ -47,7 +47,7 @@ sys.path.insert(0, str(TOOLS_DIR))
 
 import stlink  # noqa: E402
 import venv_bootstrap  # noqa: E402
-from launchcore_recover import RecoveryError, parse_image_header  # noqa: E402
+from lc_formats import FormatError, parse_image_header  # noqa: E402
 
 PROJECT = "H7-Prototype"
 BOOTLOADER_BIN = f"{PROJECT}Bootloader.bin"
@@ -439,9 +439,24 @@ def resolve_vcp_port(explicit: Optional[str], comports=None) -> str:
     return ports[0]
 
 
-def recover_command(port: str, image: Path, wait: float,
+def launchcore_dir(build_dir: Path) -> Path:
+    """LaunchCore checkout CMake fetched into this build directory."""
+    return build_dir / "_deps" / "sedslaunchcore-src"
+
+
+def launchcore_recover_script(build_dir: Path) -> Path:
+    script = launchcore_dir(build_dir) / "tools" / "launchcore_recover.py"
+    if not script.is_file():
+        raise FriendlyError(
+            f"LaunchCore's recovery client {script} is missing: the {build_dir.name} build directory "
+            "has not been configured. Run ./build.py build"
+            + (" --release" if build_dir.name == "Release" else "") + " first.")
+    return script
+
+
+def recover_command(script: Path, port: str, image: Path, slot_base: int, wait: float,
                     reset_cmd: Optional[list[str]] = None, baud: int = 115200) -> list[str]:
-    cmd = [sys.executable, str(TOOLS_DIR / "launchcore_recover.py"), port, str(image),
+    cmd = [sys.executable, str(script), port, str(image), "--slot-base", f"0x{slot_base:08X}",
            "--baud", str(baud), "--wait-for-bootloader", f"{wait:g}"]
     if reset_cmd:
         cmd += ["--reset-command", shlex.join(reset_cmd)]
@@ -451,10 +466,11 @@ def recover_command(port: str, image: Path, wait: float,
 def flash_app(ui: UI, build_dir: Path, layout: BoardLayout, port: Optional[str],
               cli: Optional[str], connect: str, wait: float, manual_reset: bool) -> None:
     image_path = require_artifact(build_dir, SLOT_A_IMAGE)
+    script = launchcore_recover_script(build_dir)
     image = image_path.read_bytes()
     try:
         header = parse_image_header(image)
-    except RecoveryError as error:
+    except FormatError as error:
         raise FriendlyError(f"{SLOT_A_IMAGE}: {error}")
     if header.slot_base_addr != layout.slot_a_base:
         raise FriendlyError(f"{SLOT_A_IMAGE} is linked for 0x{header.slot_base_addr:08X}; recovery "
@@ -475,7 +491,8 @@ def flash_app(ui: UI, build_dir: Path, layout: BoardLayout, port: Optional[str],
     ui.say("info", f"Streaming {SLOT_A_IMAGE} v{header.version} ({len(image):,} bytes) over {vcp} "
                    "(115200 baud: about 11 KiB/s).")
     try:
-        run(ui, recover_command(vcp, image_path, wait, reset_cmd), what="Recovery upload")
+        run(ui, recover_command(script, vcp, image_path, layout.slot_a_base, wait, reset_cmd),
+            what="Recovery upload")
     except FriendlyError as error:
         raise FriendlyError(
             f"{error}\nPossible fixes:\n"
@@ -587,7 +604,7 @@ def do_package(ui: UI, args: argparse.Namespace) -> None:
     require_artifact(build_dir, SLOT_B_IMAGE)
     try:
         app_version = parse_image_header(slot_a.read_bytes(), verify_payload=False).version
-    except RecoveryError as error:
+    except FormatError as error:
         raise FriendlyError(f"{SLOT_A_IMAGE}: {error}")
     bundle = build_dir / BOOTLOADER_BUNDLE
     bl_version = None

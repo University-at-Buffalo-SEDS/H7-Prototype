@@ -4,13 +4,12 @@
 #include "h7_app.h"
 
 #include "board_config.h"
-#include "board_platform.h"
+#include "h7_boot_info.h"
 #include "capture.h"
 #include "dac_out.h"
 #include "h7_config.h"
 #include "h7_storage.h"
 #include "h7_telemetry.h"
-#include "hyperflash_app.h"
 #include "launchcore/metadata.h"
 #include "launchcore/update.h"
 #include "leds.h"
@@ -102,13 +101,9 @@ void h7_error_handler(void)
 
 void h7_app_early_init(void)
 {
-    const board_boot_mailbox_t *mb = BOARD_BOOT_MAILBOX;
-    if (mb->magic == BOARD_BOOT_MAILBOX_MAGIC && mb->checksum == board_boot_mailbox_checksum(mb)) {
-        s_reset_reason = mb->reset_reason;
-        s_hyperram_ok = (mb->flags & BOARD_BOOT_FLAG_HYPERRAM_OK) != 0u;
-        s_hyperflash_ok = (mb->flags & BOARD_BOOT_FLAG_HYPERFLASH_OK) != 0u;
-    }
-    hyperflash_app_init();
+    s_reset_reason = h7_boot_reset_reason();
+    s_hyperram_ok = h7_boot_hyperram_ok();
+    s_hyperflash_ok = h7_boot_hyperflash_ok() && h7_storage_flash_init();
     (void)HAL_DTS_Start(&hdts);
     leds_init();
     dac_out_init();
@@ -163,7 +158,6 @@ static void publish_status(void)
     h7_storage_lock();
     (void)launchcore_metadata_read_latest(&md);
     h7_storage_unlock();
-    const board_boot_mailbox_t *mb = BOARD_BOOT_MAILBOX;
     h7_tel_stats_t ts;
     h7_tel_get_stats(&ts);
     ULONG pool_free = 0;
@@ -183,7 +177,7 @@ static void publish_status(void)
     s[3] = capture_state();
     put_u32(s + 4, h7_uptime_ms());
     put_u32(s + 8, h7_app_version_packed());
-    put_u32(s + 12, mb->magic == BOARD_BOOT_MAILBOX_MAGIC ? mb->bootloader_version : 0u);
+    put_u32(s + 12, h7_boot_bootloader_version());
     put_u32(s + 16, md.slot_a_version);
     put_u32(s + 20, md.slot_b_version);
     put_u32(s + 24, (uint32_t)(ext_heap_capacity() - ext_heap_used()));

@@ -40,31 +40,44 @@ internal flash (1 MiB)                    HyperFlash (64 MiB, XIP @ 0x90000000)
 ```
 
 The memory map lives in `Bootloader/board_config.h`. Linker scripts,
-packaging and tests read it from there.
+packaging and tests read it from there. The bootloader also compiles
+LaunchCore's template `board_config.h`, and CMake fails if any value differs
+between the two.
 
-- **Bootloader** (`Bootloader/`, LaunchCore + board port), from internal flash:
+- **Bootloader**, from internal flash. It is almost entirely LaunchCore:
+  - the core, the `stm32h7_external_basic` template (platform, storage routing, HyperRAM bring-up) and the STM32H7/HyperBus drivers in `bootloader/drivers/`;
+  - plus `Bootloader/board_port.c` (clock config, CubeMX OCTOSPI init, LCRP over USART2) and `Bootloader/board_launchcore_config.h`.
+
+  It:
   - Brings up the full clock tree (direct SMPS, VOS0, 25 MHz TCXO → 520 MHz).
   - Configures and **probes** both HyperBus devices.
     - HyperFlash: command byte order and latency mode are proved by reading the Infineon ID.
     - HyperRAM: CR0 is written to 6-clock fixed latency, then checked with a memory test.
   - Validates the selected slot (CRC32 + SHA-256 for pending images) and maps both devices.
   - Jumps to the application, which **executes in place** from HyperFlash.
-  - Passes what it learned to the application through a mailbox at the start of DTCM.
+  - Passes what it learned (memory status, probed HyperBus settings, bootloader version) to the application in LaunchCore's boot-info block, in the first 128 bytes of DTCM (`App/Src/h7_boot_info.c` reads it).
 - **Application** (`App/`, plus CubeMX code in `Core/`, `USBX/`, `FileX/`, `AZURE_RTOS/`):
   - Uses ThreadX threads for telemetry, USB RX/TX, capture/streaming, SD logging and service.
   - Never re-initialises OCTOSPI or reprograms the clocks it runs from.
-    - `App/Src/system_xip.c` replaces CubeMX's `SystemInit`.
+    - LaunchCore's `update_lib/src/system_xip.c` replaces CubeMX's `SystemInit`. It compiles the generated `system_stm32h7xx.c` with `SystemInit` renamed, so regeneration keeps working.
     - The OCTOSPI kernel clock is HCLK, not a PLL.
     - The IOC disables the generated `MX_OCTOSPIx_Init` calls.
   - D-cache and I-cache are on.
   - DMA buffers sit in SRAM1/2, which the MPU marks non-cacheable (`.dma_buffer`).
   - Big data goes in HyperRAM.
 - **A/B updates in HyperFlash.** The app writes the *inactive* slot while executing from the active one.
-  - The S26HL has no read-while-write, so every HyperFlash command sequence runs from ITCM with interrupts masked (`App/Src/hyperflash_app.c`).
+  - The S26HL has no read-while-write, so every HyperFlash command sequence runs from ITCM with interrupts masked. This is LaunchCore's XIP flash writer, wired up in `App/Src/h7_storage_driver.c`.
   - A 512 B page program is one ~1 ms critical section.
   - A 256 KiB sector erase runs in ~2 ms slices, using erase suspend/resume so code keeps running between slices.
-  - `tests/test_itcm_isolation.py` disassembles the linked ELFs and fails if anything in `.itcm_text` could branch out of ITCM.
+  - Every link runs LaunchCore's `check_section_isolation.py`. It fails the build if anything in `.itcm_text` could reach the HyperFlash.
   - Images are position-dependent, so the build links **two variants** (`slotA`/`slotB`). OTA sends the one for the inactive slot. No old firmware or delta is needed.
+
+## LaunchCore version
+
+`cmake/launchcore_h7.cmake` pins LaunchCore to `dev` @ `9405082`, which has
+this board's HyperBus, XIP and boot-info work upstream. No local patches are
+carried. `mkimage.py` takes the vector count from each slot's ELF and refuses
+a vector table that isn't aligned for VTOR.
 
 ## Flashing (multi-stage)
 
@@ -76,7 +89,7 @@ ST-Link cannot program the HyperFlash (no external loader), so flashing happens 
    - It then resets the target.
 2. **Application**, over the bootloader's recovery protocol on USART2.
    - Connection: the P5/P6 header, i.e. the ST-Link V3 VCP, at 115200 baud.
-   - `tools/launchcore_recover.py` streams `H7-Prototype.slotA.launchcore.img`.
+   - LaunchCore's `tools/launchcore_recover.py` (from the build's `_deps/`) streams `H7-Prototype.slotA.launchcore.img`, with `--slot-base 0x90040000`.
    - The bootloader writes slot A, validates it and boots it.
 
 ```

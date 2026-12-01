@@ -4,8 +4,6 @@
 #include "launchcore/storage.h"
 #include "tx_api.h"
 
-extern const launchcore_storage_driver_t launchcore_board_storage_driver;
-
 static TX_MUTEX s_storage_mutex;
 static TX_MUTEX s_sha_mutex;
 static bool s_ready;
@@ -15,7 +13,7 @@ void h7_storage_init(void)
     if (s_ready) return;
     (void)tx_mutex_create(&s_storage_mutex, "h7 storage", TX_INHERIT);
     (void)tx_mutex_create(&s_sha_mutex, "h7 sha256", TX_INHERIT);
-    launchcore_storage_set_driver(&launchcore_board_storage_driver);
+    (void)h7_storage_driver_register();
     (void)launchcore_storage_init();
     s_ready = true;
 }
@@ -35,13 +33,14 @@ void h7_storage_unlock(void)
     if (in_thread()) (void)tx_mutex_put(&s_storage_mutex);
 }
 
-/* Overrides of the weak hooks in Bootloader/sha256_hardware.c. */
-void board_sha256_lock(void)
+/* The HASH peripheral is shared by image validation and the SEDSnet crypto
+ * provider: overrides of LaunchCore sha256_stm32_hal.c's weak lock hooks. */
+void launchcore_sha256_lock(void)
 {
     if (in_thread()) (void)tx_mutex_get(&s_sha_mutex, TX_WAIT_FOREVER);
 }
 
-void board_sha256_unlock(void)
+void launchcore_sha256_unlock(void)
 {
     if (in_thread()) (void)tx_mutex_put(&s_sha_mutex);
 }

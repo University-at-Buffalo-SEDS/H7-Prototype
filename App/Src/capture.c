@@ -25,7 +25,7 @@
 #include <string.h>
 
 #include "adc_codec.h"
-#include "board_platform.h"
+#include "h7_boot_info.h"
 #include "capture_ring.h"
 #include "h7_app.h"
 #include "h7_config.h"
@@ -137,9 +137,7 @@ static uint32_t ms_to_ticks(uint32_t ms)
 
 static bool hyperram_ok(void)
 {
-    const board_boot_mailbox_t *mb = BOARD_BOOT_MAILBOX;
-    return mb->magic == BOARD_BOOT_MAILBOX_MAGIC && mb->checksum == board_boot_mailbox_checksum(mb) &&
-           (mb->flags & BOARD_BOOT_FLAG_HYPERRAM_OK) != 0u;
+    return h7_boot_hyperram_ok();
 }
 
 static uint32_t apb1_timer_clock_hz(void)

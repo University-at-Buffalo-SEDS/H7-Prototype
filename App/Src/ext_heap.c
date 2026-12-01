@@ -4,7 +4,7 @@
  * Large/long-lived buffers (SEDSnet TLSF arena, SD staging) come from here;
  * the capture ring has its own dedicated region.
  */
-#include "board_platform.h"
+#include "h7_boot_info.h"
 
 #include <errno.h>
 #include <stddef.h>
@@ -27,9 +27,7 @@ size_t ext_heap_used(void)
 
 static int hyperram_available(void)
 {
-    const board_boot_mailbox_t *mb = BOARD_BOOT_MAILBOX;
-    return mb->magic == BOARD_BOOT_MAILBOX_MAGIC && mb->checksum == board_boot_mailbox_checksum(mb) &&
-           (mb->flags & BOARD_BOOT_FLAG_HYPERRAM_OK) != 0u;
+    return h7_boot_hyperram_ok();
 }
 
 void *_sbrk(ptrdiff_t incr)

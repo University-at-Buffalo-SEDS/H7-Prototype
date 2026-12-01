@@ -18,7 +18,8 @@ def usable(path):
     return all((path / f).is_file() for f in ('CMakeLists.txt', 'Cargo.toml', 'build.rs'))
 
 
-def select_source(cache, repository, fallbacks, offline=False, timeout=15, ref="main"):
+def select_source(cache, repository, fallbacks, offline=False, timeout=15, ref="main",
+                  cold_timeout=180):
     if ref not in ("main", "dev"):
         raise ValueError("SEDSnet ref must be main or dev")
     cache.mkdir(parents=True, exist_ok=True)
@@ -29,9 +30,16 @@ def select_source(cache, repository, fallbacks, offline=False, timeout=15, ref="
     if not offline:
         if not upstream.exists():
             git('init', '--bare', upstream)
+        # A fetch killed by the timeout leaves shallow.lock (or a ref lock)
+        # behind, and every later fetch then fails at once. Only this script
+        # touches this cache, one configure at a time, so any lock is stale.
+        for lock in upstream.rglob('*.lock'):
+            lock.unlink(missing_ok=True)
+        # The first fetch downloads the whole tree; give it longer than an update.
+        cold = not (upstream / 'refs' / 'heads' / ref).exists()
         try:
             git('--git-dir', upstream, 'fetch', '--depth=1', '--no-tags', repository,
-                f"+refs/heads/{ref}:refs/heads/{ref}", timeout=timeout)
+                f"+refs/heads/{ref}:refs/heads/{ref}", timeout=cold_timeout if cold else timeout)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             print(f'SEDSnet {ref} unavailable; using on-disk fallback ({type(error).__name__}).', file=sys.stderr)
         else:
