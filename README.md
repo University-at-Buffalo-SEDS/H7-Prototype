@@ -23,6 +23,7 @@ ThreadX/USBX/FileX, CubeMX-generated drivers with board-owned code beside them.
 ./build.py flash                       # bootloader over SWD, then app (+ provisioning) over the ST-Link VCP
 ./build.py ota --port /dev/cu.usbmodemXXXX   # OTA over USB/SEDSnet (A/B), uses ui/ CLI
 ./build.py test                        # host tests (no hardware)
+./build.py hwtest --all --run          # test a new board's hardware first (docs/hardware-tests.md)
 cd ui && cargo run --release           # host UI
 ```
 
@@ -74,7 +75,7 @@ between the two.
 
 ## LaunchCore version
 
-`cmake/launchcore_h7.cmake` pins LaunchCore to the `v3.0.0` release (`125b7db`):
+`cmake/launchcore_fetch.cmake` pins LaunchCore to the `v3.0.0` release (`125b7db`):
 
 - Ed25519-signed images, bundles and provisioning records;
 - a provisioning record in internal flash sector 6;

@@ -12,6 +12,7 @@ before its boot-info (b) can be checked:
 | Step | Handoff item | What it proves |
 |---|---|---|
 | 0 | | Tools, builds, option bytes as shipped |
+| 0b | | The board's hardware, part by part, with the test firmware |
 | 1 | (a) | Supply, clock tree, OCTOSPI init, HyperFlash/HyperRAM probes in the bootloader |
 | 2 | (e) | LCRP recovery over USART2 / ST-Link VCP installs slot A |
 | 3 | (b) | The app receives the bootloader's boot-info (HyperRAM/HyperFlash OK) |
@@ -77,6 +78,20 @@ Conventions:
 - there is no device ID, or it is not 0x483;
 - RDP is not 0xAA;
 - any write protection, PCROP area or secure area is set.
+
+## 0b. Test the hardware by itself
+
+Before any of the firmware below, run the stand-alone hardware tests
+([hardware-tests.md](hardware-tests.md)). They name the faulty part or pin,
+which the steps below cannot.
+
+```sh
+./build.py hwtest --h7 --run     # MCU, clocks and supply first
+./build.py hwtest --all --run    # then everything that needs no wiring
+```
+
+**Stop and report if** the result is `FAIL`. The test firmware replaces the
+bootloader; step 1 puts it back.
 
 ## 1. (a) Power, clocks and HyperBus probes, bootloader only
 

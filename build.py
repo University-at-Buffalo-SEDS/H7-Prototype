@@ -30,6 +30,8 @@ Examples
   ./build.py build --flight --encryption --app-version 1.3.0   # docs/flight-keys.md
   ./build.py flash --flight --provision-e2e e2e-h7-prototype   # + the vehicle's E2E key
   ./build.py flash --dry-run                # print every SWD/LCRP step, touch nothing
+  ./build.py hwtest --all --run             # test the board itself before the main firmware
+  ./build.py hwtest --ram --flash --run     # ... or one part at a time (hwtest -h lists them)
   ./build.py protect --profile wrp --bor-level 3  # dry run: prints the option-byte plan
   ./build.py symbols                        # bring-up variables: addresses + read commands
   ./build.py decode bootinfo dump.txt       # decode memory read back with STM32_Programmer_CLI
@@ -64,6 +66,7 @@ sys.path.insert(0, str(TOOLS_DIR))
 
 import bringup  # noqa: E402
 import flight_keys  # noqa: E402
+import hwtest  # noqa: E402
 import option_bytes  # noqa: E402
 import stlink  # noqa: E402
 import venv_bootstrap  # noqa: E402
@@ -677,6 +680,79 @@ def do_flash(ui: UI, args: argparse.Namespace) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Hardware tests (HwTest/, docs/hardware-tests.md)
+# ---------------------------------------------------------------------------
+
+def hwtest_configure_command(names: list[str], args: argparse.Namespace) -> list[str]:
+    return ["cmake", "-S", str(REPO_ROOT / "HwTest"), "-B", str(REPO_ROOT / "build" / hwtest.BUILD_DIR),
+            "-G", args.generator or "Ninja",
+            f"-DCMAKE_TOOLCHAIN_FILE={_abs(args.toolchain) or REPO_ROOT / 'cmake' / 'gcc-arm-none-eabi.cmake'}",
+            "-DCMAKE_BUILD_TYPE=Release", f"-DH7_HWTEST={';'.join(names)}"]
+
+
+def hwtest_monitor(port: str, reset_cmd: Optional[list[str]], names: list[str], follow: bool) -> Optional[str]:
+    import serial  # type: ignore
+
+    def reset() -> None:
+        if reset_cmd is None:
+            print("Press the board's RESET button now.")
+            return
+        subprocess.run(reset_cmd, check=True, stdout=subprocess.DEVNULL)
+
+    try:
+        with serial.Serial(port, hwtest.BAUD, timeout=0.2) as link:
+            return hwtest.monitor(link, reset, hwtest.timeout_for(names), follow)
+    except serial.SerialException as error:
+        raise FriendlyError(f"Serial port {port}: {error}\nClose any other terminal that has it open.")
+    except subprocess.CalledProcessError as error:
+        raise FriendlyError(f"Resetting the board over SWD failed (exit {error.returncode}). Try --manual-reset.")
+
+
+def do_hwtest(ui: UI, args: argparse.Namespace) -> int:
+    names = hwtest.select([name for name in hwtest.NAMES if getattr(args, f"hw_{name}")], args.all)
+    if not names:
+        raise FriendlyError("Choose what to test, e.g. ./build.py hwtest --ram --flash, or --all. "
+                            "./build.py hwtest -h lists the tests.")
+    build_dir = REPO_ROOT / "build" / hwtest.BUILD_DIR
+    ensure_toolchain_on_path(ui)
+    build_dir.mkdir(parents=True, exist_ok=True)
+    run(ui, hwtest_configure_command(names, args), cwd=REPO_ROOT, what="CMake configure")
+    run(ui, ["cmake", "--build", str(build_dir), "--parallel"], cwd=REPO_ROOT, what="Build")
+    binary = require_artifact(build_dir, f"{hwtest.PROJECT}.bin")
+    ui.say("ok", f"Hardware test firmware: {', '.join(names)} ({binary.stat().st_size:,} bytes)  {binary}")
+    for line in hwtest.needs(names):
+        ui.say("step", f"Needs {line}")
+    if not args.run:
+        ui.say("step", "Add --run to program it and read the result.")
+        return 0
+
+    layout = load_board_layout()
+    cli = require_cli(args.stm32prog_cli)
+    port = resolve_vcp_port(args.port)
+    try:
+        device_id, output = stlink.probe_device_id(cli, args.stm32prog_connect)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise FriendlyError(f"Could not run STM32_Programmer_CLI: {error}")
+    if device_id != DEVICE_ID:
+        raise FriendlyError(
+            f"Refusing to program: expected an STM32H735 (device ID 0x{DEVICE_ID:03X}), found "
+            f"{'nothing' if device_id is None else f'0x{device_id:03X}'}. The board needs power on J13: USB does "
+            "not supply it.\n" + "\n".join(output.strip().splitlines()[-6:]))
+    ui.say("warn", "This replaces the bootloader in internal flash sector 0. Settings, the provisioning record and "
+                   "the HyperFlash slots stay. Put the bootloader back with ./build.py flash --stage bootloader.")
+    run(ui, stlink.program_command(cli, args.stm32prog_connect, binary, layout.flash_base, reset=False),
+        what="STM32_Programmer_CLI")
+    reset_cmd = None if args.manual_reset else stlink.reset_command(cli, args.stm32prog_connect)
+    verdict = hwtest_monitor(port, reset_cmd, names, args.follow)
+    if verdict is None:
+        ui.say("err", f"No result on {port}. If the LEDs show a result (green breathing = pass, red blinking = fail), "
+                      "check the USART2 wiring on P5/P6. D2 steady red = it stopped while starting the clocks.")
+        return 1
+    ui.say({"PASS": "ok", "FAIL": "err"}.get(verdict, "warn"), f"Hardware test: {verdict}")
+    return hwtest.EXIT_CODES[verdict]
+
+
+# ---------------------------------------------------------------------------
 # OTA / package / clean / test
 # ---------------------------------------------------------------------------
 
@@ -984,6 +1060,35 @@ def make_parser() -> argparse.ArgumentParser:
     f.add_argument("--manual-reset", action="store_true",
                    help="Do not reset over SWD in the app stage; press RESET when prompted.")
 
+    h = sub.add_parser(
+        "hwtest", help="Build (and --run) a small firmware that tests the board itself, part by part.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Hardware test firmware: bare metal, without the bootloader, RTOS, SEDSnet or h7-ui.\n"
+                    "Pick any combination of tests. Results are plain text on the ST-Link VCP (115200 8N1)\n"
+                    "and on the LEDs: green breathing = pass, red blinking = fail, amber = something skipped\n"
+                    "(with --leds, a pass shows the RGB breathing instead). Details: docs/hardware-tests.md.",
+        epilog="Exit code with --run: 0 pass, 1 fail or no answer, 3 incomplete (a test was skipped).\n\n"
+               "  ./build.py hwtest --leds --run\n"
+               "  ./build.py hwtest --ram --flash --run\n"
+               "  ./build.py hwtest --all --run")
+    which_tests = h.add_argument_group("tests")
+    which_tests.add_argument("--all", action="store_true",
+                             help="Every test that needs no wiring: "
+                                  + ", ".join(hwtest.select([], True)) + ".")
+    for test in hwtest.TESTS:
+        which_tests.add_argument(f"--{test.name}", dest=f"hw_{test.name}", action="store_true",
+                                 help=test.help + (f" Needs {test.needs}." if test.needs else ""))
+    h.add_argument("--run", action="store_true",
+                   help="Program the board over SWD (replaces the bootloader), reset it and print the result.")
+    h.add_argument("--follow", action="store_true",
+                   help="With --run: keep printing after the result (live ADC voltages) until Ctrl-C.")
+    h.add_argument("--port", help="ST-Link VCP serial device (auto-detected with pyserial).")
+    h.add_argument("--manual-reset", action="store_true", help="Press RESET by hand instead of an SWD reset.")
+    h.add_argument("--stm32prog-cli", help="STM32_Programmer_CLI path "
+                                           "(default: $STM32_PROGRAMMER_CLI, PATH, standard installs).")
+    h.add_argument("--stm32prog-connect", default="port=SWD",
+                   help="STM32_Programmer_CLI -c arguments (default \"port=SWD\").")
+
     o = sub.add_parser("ota", help="USB OTA through the h7-ui tool.")
     add_mode(o)
     o.add_argument("--port", required=True, help="Board USB CDC device.")
@@ -1027,12 +1132,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = make_parser().parse_args(argv)
     ui = UI(args.emoji)
     handlers = {"build": lambda: do_build(ui, options_from_args(args)), "flash": lambda: do_flash(ui, args),
+                "hwtest": lambda: do_hwtest(ui, args),
                 "ota": lambda: do_ota(ui, args), "clean": lambda: do_clean(ui, args),
                 "test": lambda: do_test(ui, args), "package": lambda: do_package(ui, args),
                 "protect": lambda: do_protect(ui, args),
                 "symbols": lambda: do_symbols(ui, args), "decode": lambda: do_decode(ui, args)}
     try:
-        handlers[args.cmd]()
+        code = handlers[args.cmd]()
+        if isinstance(code, int):  # hwtest --run: the verdict
+            return code
     except FriendlyError as error:
         if args.trace:
             raise

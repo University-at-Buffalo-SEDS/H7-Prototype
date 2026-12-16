@@ -1,21 +1,8 @@
 # LaunchCore integration for the H7 Prototype: bootloader target, application
 # update library, image/bundle/package generation.
-include(FetchContent)
-if(POLICY CMP0169)
-    cmake_policy(SET CMP0169 OLD)
-endif()
-FetchContent_Declare(
-    sedslaunchcore
-    GIT_REPOSITORY https://github.com/University-at-Buffalo-SEDS/SEDSLaunchCore.git
-    GIT_TAG 125b7dbfc24bb26b0c782a82b4ac257d8ae9e90c   # v3.0.0 release: Ed25519 signing, provisioning, LCRP rev 2, CRC unit, flashed-image adoption
-    GIT_SHALLOW FALSE)
-FetchContent_GetProperties(sedslaunchcore)
-if(NOT sedslaunchcore_POPULATED)
-    FetchContent_Populate(sedslaunchcore)
-endif()
+include("${CMAKE_SOURCE_DIR}/cmake/launchcore_fetch.cmake")  # pins the release, sets LC
 include("${CMAKE_SOURCE_DIR}/cmake/launchcore_strict_api.cmake")
-launchcore_require_strict_api("${sedslaunchcore_SOURCE_DIR}")
-set(LC "${sedslaunchcore_SOURCE_DIR}")
+launchcore_require_strict_api("${LC}")
 
 set(H7_LC_TEMPLATE "${LC}/bootloader/bsp/templates/stm32h7_external_basic")
 set(H7_LC_DRIVERS "${LC}/bootloader/drivers")
