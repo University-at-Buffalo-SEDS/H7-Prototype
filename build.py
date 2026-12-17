@@ -67,6 +67,7 @@ sys.path.insert(0, str(TOOLS_DIR))
 import bringup  # noqa: E402
 import flight_keys  # noqa: E402
 import hwtest  # noqa: E402
+import hwtest_tui  # noqa: E402
 import option_bytes  # noqa: E402
 import stlink  # noqa: E402
 import venv_bootstrap  # noqa: E402
@@ -690,18 +691,31 @@ def hwtest_configure_command(names: list[str], args: argparse.Namespace) -> list
             "-DCMAKE_BUILD_TYPE=Release", f"-DH7_HWTEST={';'.join(names)}"]
 
 
-def hwtest_monitor(port: str, reset_cmd: Optional[list[str]], names: list[str], follow: bool) -> Optional[str]:
+def hwtest_monitor(port: str, reset_cmd: Optional[list[str]], names: list[str], follow: bool,
+                   tui: bool = False) -> Optional[str]:
+    """The verdict, or None. tui: the live view; otherwise the board's text as it comes."""
     import serial  # type: ignore
 
     def reset() -> None:
         if reset_cmd is None:
-            print("Press the board's RESET button now.")
+            if not tui:
+                print("Press the board's RESET button now.")
             return
-        subprocess.run(reset_cmd, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(reset_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL if tui else None)
 
     try:
-        with serial.Serial(port, hwtest.BAUD, timeout=0.2) as link:
-            return hwtest.monitor(link, reset, hwtest.timeout_for(names), follow)
+        with serial.Serial(port, hwtest.BAUD, timeout=0.05 if tui else 0.2) as link:
+            if not tui:
+                return hwtest.monitor(link, reset, hwtest.timeout_for(names), follow)
+            report = hwtest_tui.run(link, names, reset, hwtest.timeout_for(names), reset_cmd is None)
+        if report.started is not None:
+            print("\n".join(hwtest_tui.summary(report)))
+            log = REPO_ROOT / "build" / hwtest.BUILD_DIR / "hwtest.log"
+            log.write_text("\n".join(report.log) + "\n", encoding="utf-8")
+            print(f"What the board sent: {log}")
+            if report.verdict is None:
+                raise FriendlyError("Closed before the board finished, so there is no overall result.")
+        return report.verdict
     except serial.SerialException as error:
         raise FriendlyError(f"Serial port {port}: {error}\nClose any other terminal that has it open.")
     except subprocess.CalledProcessError as error:
@@ -745,7 +759,8 @@ def do_hwtest(ui: UI, args: argparse.Namespace) -> int:
     run(ui, stlink.program_command(cli, args.stm32prog_connect, binary, layout.flash_base, reset=False),
         what="STM32_Programmer_CLI")
     reset_cmd = None if args.manual_reset else stlink.reset_command(cli, args.stm32prog_connect)
-    verdict = hwtest_monitor(port, reset_cmd, names, args.follow)
+    verdict = hwtest_monitor(port, reset_cmd, names, args.follow,
+                             tui=not args.no_tui and hwtest_tui.available())
     if verdict is None:
         ui.say("err", f"No result on {port}. If the LEDs show a result (green breathing = pass, red blinking = fail), "
                       "check the USART2 wiring on P5/P6. D2 steady red = it stopped while starting the clocks.")
@@ -1091,7 +1106,10 @@ def make_parser() -> argparse.ArgumentParser:
     h.add_argument("--run", action="store_true",
                    help="Program the board over SWD (replaces the bootloader), reset it and print the result.")
     h.add_argument("--follow", action="store_true",
-                   help="With --run: keep printing after the result (live ADC voltages) until Ctrl-C.")
+                   help="With --run --no-tui: keep printing after the result (live ADC voltages) until Ctrl-C.")
+    h.add_argument("--no-tui", action="store_true",
+                   help="With --run: print the board's text and exit with the result, instead of the live view "
+                        "that stays open until q. Automatic when the output is not a terminal.")
     h.add_argument("--port", help="ST-Link VCP serial device (auto-detected with pyserial).")
     h.add_argument("--manual-reset", action="store_true", help="Press RESET by hand instead of an SWD reset.")
     h.add_argument("--stm32prog-cli", help="STM32_Programmer_CLI path "

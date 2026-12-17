@@ -41,6 +41,7 @@ void test_sd_run(void)
         hwt_check(false, "needs the 25 MHz oscillator (SDMMC clock comes from PLL2)");
         return;
     }
+    hwt_doing("initialising the card");
     MX_SDMMC1_SD_Init();
     HAL_SD_CardInfoTypeDef info = {0};
     if (!hwt_check(hwt_mx_ok() && sd_ready() && HAL_SD_GetCardInfo(&hsd1, &info) == HAL_OK,
@@ -52,6 +53,7 @@ void test_sd_run(void)
     static uint8_t data[SD_BLOCKS * 512u] __attribute__((aligned(32)));
     static uint8_t back[SD_BLOCKS * 512u] __attribute__((aligned(32)));
     bool ok = true;
+    hwt_doing("reading the first 1 MiB");
     const uint32_t t0 = HAL_GetTick();
     for (uint32_t i = 0; ok && i < 256u; ++i) {
         ok = sd_read(back, i * SD_BLOCKS, SD_BLOCKS);
@@ -68,9 +70,11 @@ void test_sd_run(void)
         const uint32_t v = hwt_pattern(i);
         memcpy(&data[i], &v, 4u);
     }
+    hwt_doing("writing and reading back the last 4 KiB");
     const bool written = sd_write(data, block, SD_BLOCKS) && sd_read(back, block, SD_BLOCKS);
     hwt_check(written && memcmp(data, back, sizeof(data)) == 0, "write and verify 4 KiB (HAL error 0x%08lX)",
               (unsigned long)hsd1.ErrorCode);
+    hwt_doing("putting the original data back");
     const bool restored = sd_write(saved, block, SD_BLOCKS) && sd_read(back, block, SD_BLOCKS);
     hwt_check(restored && memcmp(saved, back, sizeof(saved)) == 0, "put the original data back");
 }
@@ -196,6 +200,7 @@ void test_header_run(void)
 {
     hwt_info("nothing may be plugged into P3; pins are only pulled weakly or driven low");
     unsigned stuck = 0, shorts = 0;
+    hwt_doing("pulling every pin up, then down");
     for (unsigned pass = 0; pass < 2u; ++pass) {
         const bool up = pass == 0u;
         for (unsigned i = 0; i < HEADER_PINS; ++i) header_mode(i, GPIO_MODE_INPUT, up ? GPIO_PULLUP : GPIO_PULLDOWN);
@@ -207,6 +212,7 @@ void test_header_run(void)
                       s_header[i].bit, up ? "low" : "high", up ? "GND" : "3V3");
         }
     }
+    hwt_doing("driving each pin low and watching the others");
     for (unsigned i = 0; i < HEADER_PINS; ++i) header_mode(i, GPIO_MODE_INPUT, GPIO_PULLUP);
     for (unsigned i = 0; i < HEADER_PINS; ++i) {
         s_header[i].port->BSRR = 1u << (s_header[i].bit + 16u);
@@ -241,6 +247,7 @@ void test_uart_run(void)
     uint8_t flush;
     while (HAL_UART_Receive(&huart4, &flush, 1u, 2u) == HAL_OK) {
     }
+    hwt_doing("sending 256 bytes");
     unsigned good = 0;
     for (unsigned i = 0; i < 256u; ++i) {
         const uint8_t out = (uint8_t)(i * 167u + 13u);
@@ -337,9 +344,10 @@ void test_usb_run(void)
         hwt_check(false, "needs the 25 MHz oscillator (USB clock)");
         return;
     }
-    hwt_info("connect J12 to a computer with a data cable (waiting up to 20 s)");
+    hwt_info("connect J12 to a computer with a data cable");
     MX_USB_OTG_HS_PCD_Init();
     if (!hwt_check(hwt_mx_ok() && HAL_PCD_Start(&hpcd_USB_OTG_HS) == HAL_OK, "USB controller starts")) return;
+    hwt_doing("waiting up to 20 s for the computer");
     const uint32_t t0 = HAL_GetTick();
     while (!s_usb_configured && HAL_GetTick() - t0 < 20000u) {
         if (s_usb_described && HAL_GetTick() - t0 > 5000u) break; /* some hosts never configure an unknown device */

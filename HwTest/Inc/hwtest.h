@@ -16,6 +16,9 @@ typedef struct {
  * skipped if it called hwt_skip() and nothing failed. */
 void hwt_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 bool hwt_check(bool ok, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+/* What the test does next, when it takes longer than a moment. It has no result
+ * of its own: the next hwt_check() reports that. */
+void hwt_doing(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void hwt_info(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void hwt_skip(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* Prints address, data and suspect-bit details when f has errors. bus8: the

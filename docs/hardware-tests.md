@@ -29,12 +29,30 @@ Without `--run` it only builds `build/HwTest/H7-HwTest.bin`.
 ## Reading the result
 
 The report is plain text at 115200 8N1; any terminal works. `--run` resets the
-board, prints the report, and exits with 0 (pass), 1 (fail or no answer) or 3
-(incomplete). Each test prints its checks, then a summary:
+board and opens a live view in the terminal:
+
+- top: progress, what runs now, and at the end the overall result
+- left: the tests that are done (result, time, fastest clock that passed), the
+  one running now, and the ones to come
+- right: every step of the running test with its result. `·` is work that was
+  done, `✓` a check that passed, `✗` one that failed, `▲` the limit found above
+  the firmware's clock
+- bottom: live ADC voltages once the tests are over
+
+Up/Down picks another test, PgUp/PgDn scrolls, `f` goes back to the running one,
+`l` shows the raw text, `r` runs again after the end, `q` closes it. Closing
+prints a summary and saves the raw text in `build/HwTest/hwtest.log`.
+`python3 tests/hwtest_sim.py` (or with `--fail`) shows the view without a board.
+
+The exit code is 0 (pass), 1 (fail or no answer) or 3 (incomplete). With
+`--no-tui`, or when the output is not a terminal, `--run` prints the plain text
+and exits by itself. Each test prints its steps, then a summary (`..` is what it
+does next, `ok` / `FAIL` / `skip` a result, `--` a detail):
 
 ```
-[ram] HyperRAM, all 64 MiB
+[ram] HyperRAM, 13 to 100 MHz, all 64 MiB
   ok    OCTOSPI2 controller initialises
+  ..    13.0 MHz: writing 8 MiB
   FAIL  data lines (walking 1 and 0): 8 bad words
   --    suspect data lines: DQ3
 [ram] FAIL (412 ms)

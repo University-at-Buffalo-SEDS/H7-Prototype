@@ -160,7 +160,9 @@ static bool ram_step(unsigned step)
 {
     char detail[96];
     const bool headroom = step > FIRMWARE_STEP, invert = (step & 1u) != 0u;
-    hwt_sweep_step(s_steps[step].khz, headroom);
+    const uint32_t khz = s_steps[step].khz;
+    hwt_doing(HWT_MHZ_FMT ": chip reset, configuration, quick memory test", HWT_MHZ(khz));
+    hwt_sweep_step(khz, headroom);
     const hb_status_t st = ram_start(step);
     if (st != HB_OK) {
         (void)snprintf(detail, sizeof(detail), "configuration or quick memory test failed (status %d)", (int)st);
@@ -173,15 +175,18 @@ static bool ram_step(unsigned step)
     const uint32_t part = headroom ? RAM_BYTES : 4u * 1024u * 1024u;
     hwt_fault_t f = {0};
     hwt_map_hyperram(true);
+    hwt_doing(HWT_MHZ_FMT ": writing %lu MiB", HWT_MHZ(khz), headroom ? 64ul : 8ul);
     const uint32_t t0 = HAL_GetTick();
     ram_fill(invert, 0u, part);
     if (!headroom) ram_fill(invert, RAM_BYTES - part, part);
+    const uint32_t write_ms = HAL_GetTick() - t0;
+    hwt_doing(HWT_MHZ_FMT ": reading it back", HWT_MHZ(khz));
     const uint32_t t1 = HAL_GetTick();
     ram_verify(&f, invert, 0u, part);
     if (!headroom) ram_verify(&f, invert, RAM_BYTES - part, part);
     const uint32_t t2 = HAL_GetTick(), bytes = headroom ? part : 2u * part;
     (void)snprintf(detail, sizeof(detail), "%lu MiB, %lu bad words, write %lu MB/s, read %lu MB/s",
-                   (unsigned long)(bytes >> 20), (unsigned long)f.errors, mb_per_s(bytes, t1 - t0),
+                   (unsigned long)(bytes >> 20), (unsigned long)f.errors, mb_per_s(bytes, write_ms),
                    mb_per_s(bytes, t2 - t1));
     const bool ok = step_result(step, f.errors == 0u, detail);
     hwt_fault_details(&f, true);
@@ -194,13 +199,15 @@ static bool ram_full(void)
     bool ok = true;
     for (unsigned pass = 0; pass < 2u; ++pass) {
         hwt_fault_t f = {0};
+        hwt_doing("all 64 MiB: writing %s", pass == 0u ? "the address pattern" : "its inverse");
         const uint32_t t0 = HAL_GetTick();
         ram_fill(pass == 1u, 0u, RAM_BYTES);
         const uint32_t t1 = HAL_GetTick();
         if (pass == 1u) {
-            hwt_info("holding the data for 3 s (refresh)");
+            hwt_doing("all 64 MiB: holding the data for 3 s (refresh)");
             HAL_Delay(3000u);
         }
+        hwt_doing("all 64 MiB: reading it back");
         const uint32_t t2 = HAL_GetTick();
         ram_verify(&f, pass == 1u, 0u, RAM_BYTES);
         const uint32_t t3 = HAL_GetTick();
@@ -310,8 +317,9 @@ static uint32_t flash_step_xor(unsigned step)
 static bool flash_step(unsigned step)
 {
     char detail[96];
-    const uint32_t x = flash_step_xor(step);
-    hwt_sweep_step(s_steps[step].khz, step > FIRMWARE_STEP);
+    const uint32_t x = flash_step_xor(step), khz = s_steps[step].khz;
+    hwt_doing(HWT_MHZ_FMT ": chip reset, ID%s", HWT_MHZ(khz), step > 0u ? ", reading what the slower step wrote" : "");
+    hwt_sweep_step(khz, step > FIRMWARE_STEP);
     hb_flash_exit_mmap();
     bus_clock(OCTOSPI1, step);
     flash_reset();
@@ -329,6 +337,7 @@ static bool flash_step(unsigned step)
         hwt_fault_details(&f, true);
         return ok;
     }
+    hwt_doing(HWT_MHZ_FMT ": erasing 256 KiB", HWT_MHZ(khz));
     const uint32_t t0 = HAL_GetTick();
     hb_status_t st = hb_flash_erase_sector_blocking(FLASH_TEST_OFFSET);
     const uint32_t t1 = HAL_GetTick();
@@ -339,10 +348,14 @@ static bool flash_step(unsigned step)
     }
     f = flash_compare(true, 0u);
     const bool blank = f.errors == 0u;
+    if (blank) hwt_doing(HWT_MHZ_FMT ": blank; programming 256 KiB", HWT_MHZ(khz));
     const uint32_t t2 = HAL_GetTick();
     if (blank) st = flash_program(x);
     const uint32_t t3 = HAL_GetTick();
-    if (blank && st == HB_OK) f = flash_compare(false, x);
+    if (blank && st == HB_OK) {
+        hwt_doing(HWT_MHZ_FMT ": reading it back", HWT_MHZ(khz));
+        f = flash_compare(false, x);
+    }
     (void)snprintf(detail, sizeof(detail), "erase %lu ms%s, program %lu ms (status %d), %lu bad words",
                    (unsigned long)(t1 - t0), blank ? "" : " but NOT BLANK", (unsigned long)(t3 - t2), (int)st,
                    (unsigned long)f.errors);
@@ -377,6 +390,7 @@ void test_flash_run(void)
     for (unsigned step = FIRMWARE_STEP + 1u; ok && step < STEP_COUNT; ++step) ok = flash_step(step);
 
     /* Leave it blank, at the firmware's clock. */
+    hwt_doing("back to the firmware's clock, erasing the test sector");
     hb_flash_exit_mmap();
     bus_clock(OCTOSPI1, FIRMWARE_STEP);
     flash_reset();

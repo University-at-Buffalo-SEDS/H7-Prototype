@@ -110,7 +110,7 @@ void test_leds_run(void)
         uint8_t duty[HWT_LED_COUNT] = {0};
         duty[i] = HWT_LED_FULL;
         hwt_leds_set(duty);
-        hwt_info("%s", s_leds[i].name);
+        hwt_doing("lit: %s", s_leds[i].name);
         HAL_Delay(700u);
     }
 }

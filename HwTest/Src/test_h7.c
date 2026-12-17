@@ -54,6 +54,7 @@ static bool test_internal_ram(bool report)
     SCB_DisableDCache(); /* test the cells, not the cache */
     for (unsigned i = 0; i < sizeof(blocks) / sizeof(blocks[0]); ++i) {
         hwt_fault_t f = {0};
+        if (report) hwt_doing("%s: writing and reading every bit as 0 and as 1", blocks[i].name);
         march(&f, blocks[i].base, blocks[i].bytes);
         ok = ok && f.errors == 0u;
         if (!report && f.errors == 0u) continue;
@@ -139,12 +140,14 @@ static void clock_sweep(void)
     bool ok = true;
     for (unsigned i = 0; ok && i < count; ++i) {
         const uint32_t khz = 5000u * steps[i].n / steps[i].p;
+        hwt_doing(HWT_MHZ_FMT ": changing the core clock", HWT_MHZ(khz));
         hwt_sweep_step(khz, false);
         ok = hwt_core_clock(steps[i].n, steps[i].p);
         if (!ok) {
             hwt_check(false, HWT_MHZ_FMT ": PLL1 does not start", HWT_MHZ(khz));
             break;
         }
+        hwt_doing(HWT_MHZ_FMT ": internal flash, internal RAM, CRC/HASH/AES", HWT_MHZ(khz));
         const uint32_t now = image_sum();
         if (i == 0u) sum = now;
         const bool flash = now == sum, ram = test_internal_ram(false), units = test_crypto(false);
@@ -193,12 +196,14 @@ void test_rtc_run(void)
     RCC_OscInitTypeDef osc = {0};
     osc.OscillatorType = RCC_OSCILLATORTYPE_LSE;
     osc.LSEState = RCC_LSE_ON;
+    hwt_doing("starting the crystal (up to 5 s)");
     const uint32_t start = HAL_GetTick();
     if (!hwt_check(HAL_RCC_OscConfig(&osc) == HAL_OK, "32.768 kHz crystal (Y2) starts")) return;
     hwt_info("started in %lu ms", (unsigned long)(HAL_GetTick() - start));
     MX_RTC_Init();
     if (!hwt_check(hwt_mx_ok(), "RTC initialises on the crystal")) return;
 
+    hwt_doing("timing 2 s of the crystal with the 25 MHz oscillator");
     /* Core cycles (25 MHz oscillator) between RTC second edges (crystal). */
     uint32_t edge[2] = {0}, seen = 0, last = 0xFFu;
     const uint32_t t0 = HAL_GetTick();

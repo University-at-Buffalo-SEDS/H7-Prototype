@@ -14,6 +14,8 @@ from test_core_pure import CC
 from test_tools_support import REPO_ROOT, load_build_module
 
 import hwtest
+import hwtest_sim
+import hwtest_tui
 
 build = load_build_module()
 QUIET = build.UI("off")
@@ -166,6 +168,80 @@ class Monitor(unittest.TestCase):
         self.assertIsNone(self.run_monitor()[0])
 
 
+class LiveView(unittest.TestCase):
+    def play(self, fail=False, until="HWTEST RESULT"):
+        report, now = hwtest_tui.Report(hwtest_sim.NAMES, 0.0), 0.0
+        for wait, line in hwtest_sim.script(fail):
+            now += wait
+            report.feed(line, now)
+            if until in line:
+                break
+        return report, now
+
+    def text(self, report, now, view=None, width=100, height=40, **kw):
+        rows = hwtest_tui.frame(report, view or hwtest_tui.View(), width, height, now, **kw)
+        self.assertEqual(len(rows), height)
+        lines = ["".join(text for text, _ in row) for row in rows]
+        self.assertEqual({len(line) for line in lines}, {width})
+        return "\n".join(lines)
+
+    def test_firmware_prints_the_lines_that_are_parsed(self):
+        main = (HW / "Src" / "main.c").read_text()
+        for prefix in hwtest_tui.STEPS:
+            self.assertIn(f'"{prefix}"', main)
+        for part in ("HWTEST START: H7 Prototype hardware test, %u test(s):", "HWTEST RESUME: test '%s' hung",
+                     "so this is its limit", '"[%s] %s (%lu ms)', '"  %-8s %s"', '", passed up to "', "WARNING: "):
+            self.assertIn(part, main)
+        self.assertIn('"LIMIT: "', (HW / "Src" / "test_memory.c").read_text())
+
+    def test_done_now_and_to_come(self):
+        report, now = self.play(until="holding the data")
+        self.assertEqual([t.state for t in report.tests], ["PASS", "PASS", "running"] + ["waiting"] * 6)
+        text = self.text(report, now + 1)
+        self.assertLess(text.index("DONE"), text.index("NOW"))
+        self.assertLess(text.index("NOW"), text.index("TO COME"))
+        self.assertIn("ram: all 64 MiB: holding the data for 3 s", text)
+        self.assertIn("2/9", text)
+
+    def test_stall_above_the_firmware_clock_is_a_limit(self):
+        report, now = self.play(until="[adc]")
+        self.assertEqual(report.find("flash").state, "PASS")
+        self.assertNotIn("fail", [s.kind for s in report.find("flash").steps])
+        report, now = self.play()
+        self.assertEqual((report.verdict, report.find("flash").top_clock), ("INCOMPLETE", "65.0 MHz"))
+        self.assertIn("nothing failed, but skipped: sd", self.text(report, now))
+
+    def test_hang_is_a_failure_with_the_step_it_hung_in(self):
+        report = hwtest_tui.Report(["ram"], 0.0)
+        for line in ("HWTEST START: H7 Prototype hardware test, 1 test(s): ram", "[ram] HyperRAM", "  ..    13.0 MHz: writing",
+                     "HWTEST RESUME: test 'ram' hung and the watchdog reset the board", "  --    it was trying 13.0 MHz",
+                     "  ram      FAIL (hung, watchdog reset)", "HWTEST RESULT: FAIL (0 passed, 1 failed, 0 skipped)"):
+            report.feed(line, 1.0)
+        test = report.tests[0]
+        self.assertTrue(test.state == "FAIL" and test.hung and test.steps[0].stalled)
+        self.assertEqual(report.verdict, "FAIL")
+
+    def test_failure_is_shown_first_and_summarised(self):
+        report, now = self.play(fail=True)
+        self.assertIn("failed: ram; skipped: sd", self.text(report, now))
+        self.assertIn("suspect data lines: DQ3", self.text(report, now))
+        self.assertIn("data lines (walking 1 and 0): 8 bad words", "\n".join(hwtest_tui.summary(report)))
+
+    def test_every_size_scroll_and_glyph_set_draws(self):
+        for stop in ("HWTEST START", "[rtc]", "86.6 MHz", "HWTEST RESULT"):
+            report, now = self.play(until=stop)
+            for width, height in ((20, 5), (64, 16), (80, 24), (200, 60)):
+                for view in (hwtest_tui.View(), hwtest_tui.View("usb"), hwtest_tui.View("h7", scroll=999),
+                             hwtest_tui.View(show_log=True)):
+                    self.text(report, now, view, width, height, glyphs=hwtest_tui.ASCII).encode("ascii")
+
+    def test_old_output_before_the_reset_is_ignored(self):
+        report = hwtest_tui.Report(["ram"], 0.0)
+        report.feed("HWTEST RESULT: PASS (old)", 1.0)
+        self.assertIsNone(report.verdict)
+        self.assertIn("waiting for the board", self.text(report, 1.0))
+
+
 class Command(unittest.TestCase):
     def run_cmd(self, *argv, device=0x483, verdict="PASS"):
         ran = []
@@ -195,6 +271,9 @@ class Command(unittest.TestCase):
         self.assertEqual(ran[2][0], "/cli")
         self.assertEqual(ran[2][-2:], ["0x08000000", "-v"])  # the monitor resets, once it is listening
         self.assertEqual(monitor.call_args.args[1], ["/cli", "-c", "port=SWD", "-rst"])
+        with mock.patch.object(build.hwtest_tui, "available", return_value=True):
+            self.assertTrue(self.run_cmd("--leds", "--run")[2].call_args.kwargs["tui"])
+            self.assertFalse(self.run_cmd("--leds", "--run", "--no-tui")[2].call_args.kwargs["tui"])
 
     def test_refusals(self):
         with self.assertRaisesRegex(build.FriendlyError, "Choose what to test"):

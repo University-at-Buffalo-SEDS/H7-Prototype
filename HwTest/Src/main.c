@@ -119,6 +119,14 @@ bool hwt_check(bool ok, const char *fmt, ...)
     return ok;
 }
 
+void hwt_doing(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vprint("  ..    ", fmt, ap);
+    va_end(ap);
+}
+
 void hwt_info(const char *fmt, ...)
 {
     va_list ap;

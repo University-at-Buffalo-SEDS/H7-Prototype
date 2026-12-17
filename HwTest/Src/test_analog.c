@@ -166,7 +166,9 @@ void test_adc_run(void)
         hwt_check(false, "needs the 25 MHz oscillator (ADC clock comes from PLL2)");
         return;
     }
+    hwt_doing("measuring VREF+ and the 3V3D rail");
     check_supplies();
+    hwt_doing("sampling all inputs for 200 ms");
     check_dma_scan();
     if (!hwt_check(adc1_setup(), "ADC1 initialises and calibrates")) return;
     for (unsigned i = 0; i < 4u; ++i) {
@@ -281,6 +283,7 @@ void test_loop_run(void)
     static const int32_t levels[] = {600, 1050, 1500, 1950, 2400};
     enum { N = sizeof(levels) / sizeof(levels[0]) };
     int32_t v[4][N];
+    hwt_doing("setting five levels and reading them back");
     for (unsigned k = 0; k < N; ++k) {
         dac_mv(DAC_CHANNEL_1, levels[k]);
         dac_mv(DAC_CHANNEL_2, levels[k]);
