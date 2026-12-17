@@ -66,7 +66,10 @@ The board's hostname is `H7`. It announces discovery on connect.
 ### H7_ADC_SAMPLES (4 × f32)
 Calibrated volts for BUFFER1..BUFFER4, sent at `live_rate_hz` while live
 streaming is on: `volts = (code / 65535 * 3.0) * gain[ch] + offset[ch]`. The
-ADC reference is the 3.0 V REF3430.
+ADC reference is the 3.0 V REF3430. It drives VREF+, so the MCU's internal
+reference buffer (VREFBUF), which drives the same pin, must never be enabled:
+that would damage the chip. `tests/test_regeneration_safety.py` checks that no
+code or CubeMX setting uses it.
 
 ### H7_ADC_BLOCK (dynamic, header 16 B + samples, total <= 496 B)
 | off | type | field |

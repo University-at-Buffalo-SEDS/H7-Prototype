@@ -10,6 +10,8 @@ same HyperBus drivers as the bootloader.
 ./build.py hwtest --h7 --run          # one part
 ./build.py hwtest --ram --flash --run # any combination
 ./build.py hwtest --all --run         # everything that needs no wiring
+./build.py hwtest --all-sdmmc --run   # the same without the SD card test
+./build.py hwtest --full --run        # every test, with the wiring below in place
 ```
 
 Without `--run` it only builds `build/HwTest/H7-HwTest.bin`.
@@ -62,10 +64,10 @@ Start with `--h7`. The others depend on the clocks and supplies it checks.
 
 | Flag | Checks | What it cannot see |
 |---|---|---|
-| `--h7` | device ID, flash size, 520 MHz from the 25 MHz oscillator (Y1), SMPS supply, every internal RAM, CRC/HASH/AES/RNG units, die temperature | |
+| `--h7` | device ID, flash size, 520 MHz from the 25 MHz oscillator (Y1), SMPS supply, then a clock sweep from 50 to 520 MHz, every internal RAM, CRC/HASH/AES/RNG units, die temperature | |
 | `--rtc` | the 32.768 kHz crystal (Y2) starts and agrees with Y1 within 200 ppm | |
-| `--ram` | HyperRAM: walking bits, one cell per address bit, byte writes, then all 64 MiB with a pattern and its inverse, the second after a 3 s hold. Names suspect DQ lines | |
-| `--flash` | HyperFlash: RSTO#/INT# levels, ID, then erase, program and verify of one sector with a pattern and its inverse | the rest of the array |
+| `--ram` | HyperRAM: clock sweep from 13 to 100 MHz. At the firmware's 52 MHz also walking bits, one cell per address bit, byte writes, and all 64 MiB with a pattern and its inverse, the second after a 3 s hold. Names suspect DQ lines | |
+| `--flash` | HyperFlash: RSTO#/INT# levels, then ID, erase, program and verify of one sector at each clock from 13 to 100 MHz | the rest of the array |
 | `--adc` | VREF+ (U2), the 3V3D rail, the four input buffers (U3), timer + DMA sampling. Then prints the four voltages every second (`--follow`) | accuracy: apply a known voltage to P1/P2 and compare |
 | `--dac` | both DAC pins, and that the DAC2 amplifier (U9) regulates. Then a 1 kHz sine on J8 (0.5 to 2.5 V) and triangle on J6 | the output buffers (U8) and SMAs: use a scope or `--loop` |
 | `--sd` | card detect, reads 1 MiB, writes and verifies the last 4 KiB and puts the data back. Skipped without a card | |
@@ -79,14 +81,60 @@ Start with `--h7`. The others depend on the clocks and supplies it checks.
 `--all` is every test except `--usb`, `--uart` and `--loop`; add those to it
 when the wiring is in place.
 
+`--full` is every test. Before starting it:
+
+- insert an SD card in J7 (without one the result is `INCOMPLETE`)
+- connect J12 to a computer with a USB data cable
+- put a jumper across J10 pins 1 and 2 (UART4)
+- wire J8 to P1-3 and P2-3, and J6 to P1-4 and P2-4
+- unplug everything from P3
+
+USB, UART and loop fail if theirs is missing. CAN needs nothing: the test passes
+without another node, and says so when one acknowledges the frame.
+
+### Clock sweeps
+
+`--h7`, `--ram` and `--flash` start slow and go one step faster each time the
+previous step passed. The summary shows the fastest clock that passed:
+
+```
+  ram      PASS, passed up to 86.6 MHz
+```
+
+| Test | Steps (MHz) | Must pass | At each step |
+|---|---|---|---|
+| `--h7` | 50, 100, 200, 300, 400, 480, 520 | all | internal flash reads the same, internal RAM march, CRC/HASH/AES |
+| `--ram` | 13, 26, 37, 52, 65, 86.6, 100 | up to 52 | chip reset, configure, write and read back 8 MiB (all 64 MiB above 52) |
+| `--flash` | 13, 26, 37, 52, 65, 86.6, 100 | up to 52 | chip reset, ID, read what the previous step wrote, erase, program, verify 256 KiB |
+
+- 520 MHz is what the firmware uses for the core. 100 MHz is the most the
+  STM32H735 allows on HyperBus (DS13312 table 82).
+- The bootloader and the application run both memories at 52 MHz. A failure up
+  to there fails the test. Above it the sweep only looks for the limit: it
+  prints `LIMIT`, or the watchdog resets the board, and the test still passes.
+- A failure at the slowest clock points to wiring, power or a dead chip. A pass
+  when slow and a failure when fast points to signal integrity or timing.
+- The sweep keeps the firmware's sampling settings (delay block not tuned, I/O
+  compensation cell off). A limit below 100 MHz can be those settings rather
+  than the board.
+
 Notes:
 
 - `--flash` uses the sector at `0x93000000`, past both application slots, and
-  leaves it blank. The sector is rated for far more erases than testing needs.
+  leaves it blank (unless a step above 52 MHz stalled). The sector is rated for far more erases than testing needs.
 - DAC2 is inverted on this board: U9 turns the DAC voltage around 1.5 V, with a
   gain that depends on the DAC's own output resistance (about 0.8 to 1.3).
 - `--can` sends two kinds of test signal on the bus. Do not run it on a bus
   that is in use.
+
+## No SD card
+
+Without a card, `--sd` is skipped and everything else runs; the overall result
+is then `INCOMPLETE` because the socket was not tested. `--all-sdmmc` (also
+`--all-no-sd`) is `--all` minus the SD card test, so a board without a card can
+end in `PASS`. The main firmware does
+not need a card either: it starts, and only SD logging is off until one is
+inserted.
 
 ## Adding a test
 

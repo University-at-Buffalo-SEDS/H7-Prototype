@@ -13,16 +13,16 @@
 
 static const hwt_test_t s_tests[] = {
 #if HWTEST_H7
-    {"h7", "MCU, clocks, internal RAM, CRC/HASH/AES/RNG, temperature", test_h7_run, NULL},
+    {"h7", "MCU, 50 to 520 MHz, internal RAM, CRC/HASH/AES/RNG, temperature", test_h7_run, NULL},
 #endif
 #if HWTEST_RTC
     {"rtc", "32.768 kHz crystal against the 25 MHz oscillator", test_rtc_run, NULL},
 #endif
 #if HWTEST_RAM
-    {"ram", "HyperRAM, all 64 MiB", test_ram_run, NULL},
+    {"ram", "HyperRAM, 13 to 100 MHz, all 64 MiB", test_ram_run, NULL},
 #endif
 #if HWTEST_FLASH
-    {"flash", "HyperFlash ID, erase, program, verify", test_flash_run, NULL},
+    {"flash", "HyperFlash, 13 to 100 MHz: ID, erase, program, verify", test_flash_run, NULL},
 #endif
 #if HWTEST_ADC
     {"adc", "reference, 3V3 rail, input buffers, ADC DMA", test_adc_run, test_adc_live},
@@ -63,9 +63,12 @@ typedef struct {
     uint32_t count;
     uint32_t current;
     uint32_t done;
+    uint32_t sweep_khz;       /* clock being tried by the current test, 0 = no sweep */
+    uint32_t headroom_result; /* not 0: above the firmware's clock; result if it stalls */
+    uint32_t passed_khz[MAX_TESTS]; /* fastest clock that passed, 0 = no sweep */
     uint8_t results[MAX_TESTS];
 } hwt_report_t;
-#define REPORT_MAGIC (0x48575431u ^ (uint32_t)TEST_COUNT) /* "HWT1" */
+#define REPORT_MAGIC (0x48575432u ^ (uint32_t)TEST_COUNT) /* "HWT2" */
 __attribute__((section(".noinit"), aligned(32))) volatile hwt_report_t g_hwtest_report;
 
 static bool s_clock_ok;
@@ -133,25 +136,28 @@ void hwt_skip(const char *fmt, ...)
     s_skipped = true;
 }
 
+void hwt_fault_details(const hwt_fault_t *f, bool bus8)
+{
+    if (f->errors == 0u) return;
+    hwt_info("first at 0x%08lX: expected 0x%08lX, read 0x%08lX; bad bits 0x%08lX", (unsigned long)f->first_addr,
+             (unsigned long)f->first_expected, (unsigned long)f->first_got, (unsigned long)f->bad_bits);
+    const uint8_t dq = hwt_fault_dq_lines(f);
+    if (bus8 && dq == 0xFFu) {
+        hwt_info("every data line is affected: suspect power, reset, clock, chip select or strobe");
+    } else if (bus8) {
+        char list[8 * 4 + 1];
+        size_t n = 0;
+        for (unsigned i = 0; i < 8u; ++i)
+            if (dq & (1u << i)) n += (size_t)snprintf(list + n, sizeof(list) - n, " DQ%u", i);
+        hwt_info("suspect data lines:%s", list);
+    }
+}
+
 bool hwt_check_faults(const hwt_fault_t *f, bool bus8, const char *what)
 {
-    if (!hwt_check(f->errors == 0u, "%s: %lu bad words", what, (unsigned long)f->errors)) {
-        hwt_info("first at 0x%08lX: expected 0x%08lX, read 0x%08lX; bad bits 0x%08lX",
-                 (unsigned long)f->first_addr, (unsigned long)f->first_expected, (unsigned long)f->first_got,
-                 (unsigned long)f->bad_bits);
-        const uint8_t dq = hwt_fault_dq_lines(f);
-        if (bus8 && dq == 0xFFu) {
-            hwt_info("every data line is affected: suspect power, reset, clock, chip select or strobe");
-        } else if (bus8) {
-            char list[8 * 4 + 1];
-            size_t n = 0;
-            for (unsigned i = 0; i < 8u; ++i)
-                if (dq & (1u << i)) n += (size_t)snprintf(list + n, sizeof(list) - n, " DQ%u", i);
-            hwt_info("suspect data lines:%s", list);
-        }
-        return false;
-    }
-    return true;
+    const bool ok = hwt_check(f->errors == 0u, "%s: %lu bad words", what, (unsigned long)f->errors);
+    hwt_fault_details(f, bus8);
+    return ok;
 }
 
 void hwt_alive(void)
@@ -228,6 +234,13 @@ void hwt_map_hyperram(bool cached)
                cached ? MPU_ACCESS_BUFFERABLE : MPU_ACCESS_NOT_BUFFERABLE);
 }
 
+void hwt_unmap_hyperram(void)
+{
+    SCB_CleanInvalidateDCache();
+    mpu_region(MPU_REGION_NUMBER1, 0x70000000u, MPU_REGION_SIZE_64MB, 0u, MPU_REGION_NO_ACCESS, MPU_TEX_LEVEL0,
+               MPU_ACCESS_NOT_CACHEABLE, MPU_ACCESS_NOT_BUFFERABLE);
+}
+
 void hwt_map_hyperflash(void)
 {
     /* Device memory: no speculative reads while the controller is in command mode. */
@@ -254,6 +267,23 @@ static void periph_clock_init(void)
     c.SdmmcClockSelection = RCC_SDMMCCLKSOURCE_PLL2;
     c.AdcClockSelection = RCC_ADCCLKSOURCE_PLL2;
     if (HAL_RCCEx_PeriphCLKConfig(&c) != HAL_OK) Error_Handler();
+}
+
+bool hwt_core_clock(uint32_t n, uint32_t p)
+{
+    /* PLL1 cannot change while it drives the core: step over the HSI. */
+    RCC_ClkInitTypeDef hsi = {0};
+    hsi.ClockType = RCC_CLOCKTYPE_SYSCLK;
+    hsi.SYSCLKSource = RCC_SYSCLKSOURCE_HSI;
+    bool ok = HAL_RCC_ClockConfig(&hsi, FLASH_LATENCY_3) == HAL_OK;
+    launchcore_stm32h7_clock_config_t clock = LAUNCHCORE_STM32H7_CLOCK_H7_PROTOTYPE;
+    clock.plln = n;
+    clock.pllp = p;
+    ok = ok && launchcore_stm32h7_clock_init(&clock) == LAUNCHCORE_STM32H7_CLOCK_OK;
+    SystemCoreClockUpdate();
+    MX_USART2_UART_Init();
+    hwt_leds_start();
+    return ok;
 }
 
 static void watchdog_start(void)
@@ -302,6 +332,20 @@ static void report_set(uint32_t index, uint8_t result)
     g_hwtest_report.current = index;
     if (index < MAX_TESTS) g_hwtest_report.results[index] = result;
     SCB_CleanDCache_by_Addr((uint32_t *)&g_hwtest_report, (int32_t)sizeof(g_hwtest_report));
+}
+
+void hwt_sweep_step(uint32_t khz, bool headroom)
+{
+    g_hwtest_report.sweep_khz = khz;
+    g_hwtest_report.headroom_result = headroom ? (s_failed ? HWT_FAIL : s_skipped ? HWT_SKIP : HWT_PASS) : 0u;
+    SCB_CleanDCache_by_Addr((uint32_t *)&g_hwtest_report, (int32_t)sizeof(g_hwtest_report));
+}
+
+void hwt_sweep_passed(uint32_t khz)
+{
+    const uint32_t i = g_hwtest_report.current;
+    if (i < MAX_TESTS && khz > g_hwtest_report.passed_khz[i]) g_hwtest_report.passed_khz[i] = khz;
+    hwt_sweep_step(0u, false);
 }
 
 static void report_reset(void)
@@ -360,8 +404,14 @@ int main(void)
     unsigned first = 0u;
     if (resumed) {
         first = g_hwtest_report.current + 1u;
-        report_set(g_hwtest_report.current, HWT_HUNG);
+        const uint32_t khz = g_hwtest_report.sweep_khz, headroom = g_hwtest_report.headroom_result;
         hwt_printf("\r\nHWTEST RESUME: test '%s' hung and the watchdog reset the board\r\n", s_tests[first - 1u].name);
+        if (khz != 0u) hwt_info("it was trying " HWT_MHZ_FMT, HWT_MHZ(khz));
+        if (headroom != 0u)
+            hwt_info("that is faster than the firmware runs it, so this is its limit and not a fault; "
+                     "the steps after it were not run");
+        report_set(g_hwtest_report.current, headroom != 0u ? (uint8_t)headroom : (uint8_t)HWT_HUNG);
+        hwt_sweep_step(0u, false);
     } else {
         report_reset();
         hwt_printf("\r\n\r\nHWTEST START: H7 Prototype hardware test, %u test(s):", (unsigned)TEST_COUNT);
@@ -378,6 +428,7 @@ int main(void)
         report_set(i, HWT_RUNNING);
         s_failed = false;
         s_skipped = false;
+        hwt_sweep_step(0u, false);
         hwt_leds_mode(HWT_LED_RUNNING);
         hwt_printf("\r\n[%s] %s\r\n", s_tests[i].name, s_tests[i].what);
         const uint32_t start = HAL_GetTick();
@@ -391,8 +442,12 @@ int main(void)
     g_hwtest_report.done = 1u;
     report_set(TEST_COUNT, HWT_NOT_RUN);
     hwt_printf("\r\n");
-    for (unsigned i = 0; i < TEST_COUNT; ++i)
-        hwt_printf("  %-8s %s\r\n", s_tests[i].name, hwt_result_name(g_hwtest_report.results[i]));
+    for (unsigned i = 0; i < TEST_COUNT; ++i) {
+        hwt_printf("  %-8s %s", s_tests[i].name, hwt_result_name(g_hwtest_report.results[i]));
+        const uint32_t khz = g_hwtest_report.passed_khz[i];
+        if (khz != 0u) hwt_printf(", passed up to " HWT_MHZ_FMT, HWT_MHZ(khz));
+        hwt_printf("\r\n");
+    }
     print_result();
 
     const char *v = verdict();

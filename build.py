@@ -709,9 +709,11 @@ def hwtest_monitor(port: str, reset_cmd: Optional[list[str]], names: list[str], 
 
 
 def do_hwtest(ui: UI, args: argparse.Namespace) -> int:
-    names = hwtest.select([name for name in hwtest.NAMES if getattr(args, f"hw_{name}")], args.all)
+    names = hwtest.select([name for name in hwtest.NAMES if getattr(args, f"hw_{name}")],
+                          args.all, args.all_sdmmc, args.full)
     if not names:
         raise FriendlyError("Choose what to test, e.g. ./build.py hwtest --ram --flash, or --all. "
+                            "Use --all-sdmmc for all without an SD card, --full for the wired tests too. "
                             "./build.py hwtest -h lists the tests.")
     build_dir = REPO_ROOT / "build" / hwtest.BUILD_DIR
     ensure_toolchain_on_path(ui)
@@ -1070,11 +1072,19 @@ def make_parser() -> argparse.ArgumentParser:
         epilog="Exit code with --run: 0 pass, 1 fail or no answer, 3 incomplete (a test was skipped).\n\n"
                "  ./build.py hwtest --leds --run\n"
                "  ./build.py hwtest --ram --flash --run\n"
-               "  ./build.py hwtest --all --run")
+               "  ./build.py hwtest --all --run\n"
+               "  ./build.py hwtest --all-sdmmc --run   (no SD card)\n"
+               "  ./build.py hwtest --full --run        (everything; needs the wiring)")
     which_tests = h.add_argument_group("tests")
     which_tests.add_argument("--all", action="store_true",
                              help="Every test that needs no wiring: "
                                   + ", ".join(hwtest.select([], True)) + ".")
+    which_tests.add_argument("--all-sdmmc", "--all-no-sd", action="store_true",
+                             help="All minus SDMMC: as --all but without the SD card test, so a board "
+                                  "with no card can pass.")
+    which_tests.add_argument("--full", action="store_true",
+                             help="Every test, also those that need wiring. Connect first: "
+                                  + "; ".join(hwtest.needs(hwtest.NAMES)) + "; and an SD card.")
     for test in hwtest.TESTS:
         which_tests.add_argument(f"--{test.name}", dest=f"hw_{test.name}", action="store_true",
                                  help=test.help + (f" Needs {test.needs}." if test.needs else ""))

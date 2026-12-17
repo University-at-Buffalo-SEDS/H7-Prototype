@@ -27,10 +27,10 @@ class HwTest:
 # Same names and order as H7_HWTEST_NAMES in HwTest/CMakeLists.txt and
 # s_tests[] in HwTest/Src/main.c (tests/test_hwtest.py).
 TESTS = (
-    HwTest("h7", "MCU: ID, 520 MHz clock, supply, all internal RAM, CRC/HASH/AES/RNG, temperature."),
+    HwTest("h7", "MCU: ID, supply, internal flash/RAM and CRC/HASH/AES at 50 to 520 MHz, RNG, temperature."),
     HwTest("rtc", "32.768 kHz crystal: starts, and agrees with the 25 MHz oscillator."),
-    HwTest("ram", "HyperRAM: data lines, address bits, byte writes, all 64 MiB twice (names bad DQ lines)."),
-    HwTest("flash", "HyperFlash: ID, erase, program and verify one unused sector. Firmware slots are not touched."),
+    HwTest("ram", "HyperRAM: write and read back at 13 to 100 MHz, data/address lines, all 64 MiB (names bad DQ lines)."),
+    HwTest("flash", "HyperFlash: ID, erase, program, verify one unused sector at 13 to 100 MHz. Firmware slots are not touched."),
     HwTest("adc", "VREF+, 3V3 rail, the four input buffers, timer + DMA sampling. Then prints the input voltages."),
     HwTest("dac", "DAC pins and the DAC2 amplifier. Then outputs a 1 kHz sine (J8) and triangle (J6) for a scope."),
     HwTest("sd", "micro-SD: read 1 MiB, write/verify/restore the last 4 KiB. Skipped without a card."),
@@ -45,11 +45,17 @@ TESTS = (
 NAMES = tuple(test.name for test in TESTS)
 
 
-def select(wanted: Iterable[str], everything: bool) -> list[str]:
-    """Chosen tests in firmware order. --all adds every test that needs no wiring."""
+def select(wanted: Iterable[str], everything: bool, all_but_sd: bool = False,
+           full: bool = False) -> list[str]:
+    """Chosen tests in firmware order. --all adds every test that needs no wiring,
+    --all-sdmmc the same without the SD card, whose absence makes --all INCOMPLETE. --full is every test there is."""
     chosen = set(wanted)
     if everything:
         chosen |= {test.name for test in TESTS if not test.needs}
+    if all_but_sd:
+        chosen |= {test.name for test in TESTS if not test.needs and test.name != "sd"}
+    if full:
+        chosen |= set(NAMES)
     return [name for name in NAMES if name in chosen]
 
 
@@ -60,7 +66,7 @@ def needs(names: Iterable[str]) -> list[str]:
 
 def timeout_for(names: Iterable[str]) -> float:
     """Generous: a hung test costs up to 14 s until the watchdog moves on."""
-    slow = {"ram": 60.0, "flash": 40.0, "usb": 30.0, "leds": 15.0, "sd": 30.0}
+    slow = {"h7": 30.0, "ram": 90.0, "flash": 90.0, "usb": 30.0, "leds": 15.0, "sd": 30.0}
     return 20.0 + sum(slow.get(name, 15.0) for name in names)
 
 

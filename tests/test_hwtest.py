@@ -38,6 +38,10 @@ class TestList(unittest.TestCase):
         every = hwtest.select([], True)
         self.assertEqual([n for n in hwtest.NAMES if n not in every], ["usb", "uart", "loop"])
         self.assertIn("usb", hwtest.select(["usb"], True))
+        without_sd = hwtest.select([], False, all_but_sd=True)
+        self.assertEqual(without_sd, [name for name in every if name != "sd"])
+        self.assertIn("sd", every)
+        self.assertEqual(hwtest.select([], False, full=True), list(hwtest.NAMES))
         self.assertEqual(len(hwtest.needs(["uart", "ram"])), 1)
 
     def test_help_lists_every_test(self):
@@ -68,6 +72,44 @@ class FirmwareSources(unittest.TestCase):
         self.assertGreaterEqual(0x90000000 + offset, end)
         self.assertLessEqual(offset + 0x40000, 0x04000000)
         self.assertEqual(offset % 0x40000, 0)
+
+    def test_memory_clock_sweep(self):
+        """Steps rise from slow to the chip's 100 MHz limit and include exactly
+        what CubeMX sets up for the bootloader and the application."""
+        source = (HW / "Src" / "test_memory.c").read_text()
+        octospi = (REPO_ROOT / "Core" / "Src" / "octospi.c").read_text()
+        define = lambda name: int(re.search(rf"#define {name} (\d+)u", source).group(1))
+        kernel = {"D1HCLK": 260000, "PLL2": 200000}
+        steps = [(int(khz), src, int(div)) for khz, src, div in
+                 re.findall(r"\{(\d+)u, RCC_OSPICLKSOURCE_(\w+), (\d+)u\}", source)]
+        for khz, src, div in steps:
+            self.assertEqual(khz, kernel[src] // div)
+        self.assertEqual(steps, sorted(steps))
+        self.assertEqual(steps[-1][0], 100000)
+        self.assertEqual(re.findall(r"OspiClockSelection = RCC_OSPICLKSOURCE_(\w+);", octospi), ["D1HCLK"] * 2)
+        self.assertEqual(re.findall(r"ClockPrescaler = (\d+);", octospi), [str(steps[define("FIRMWARE_STEP")][2])] * 2)
+        self.assertEqual(steps[define("FIRMWARE_STEP")][0], define("FIRMWARE_KHZ"))
+        self.assertIn(f"hospi2.Init.Refresh = {define('RAM_REFRESH')};", octospi)
+        self.assertIn(f"hospi1.Init.ChipSelectHighTime = {define('FLASH_CSHT')};", octospi)
+
+    def test_core_clock_sweep_ends_at_the_firmware_clock(self):
+        steps = re.search(r"steps\[\] = \{(.*)\};", (HW / "Src" / "test_h7.c").read_text()).group(1)
+        mhz = [5 * int(n) // int(p) for n, p in re.findall(r"\{(\d+), (\d+)\}", steps)]
+        self.assertEqual(mhz, sorted(mhz))
+        self.assertEqual((mhz[0], mhz[-1]), (50, 520))
+        self.assertTrue(all(5 * int(n) >= 192 for n, _ in re.findall(r"\{(\d+), (\d+)\}", steps)))  # wide VCO range
+
+    def test_application_boots_without_an_sd_card(self):
+        """Start-up must not touch the card (a CubeMX regeneration could add it
+        back, and its failure path is the fatal Error_Handler), and the logger
+        thread must drop below the USB device thread before it waits for one."""
+        self.assertNotIn("MX_SDMMC1_SD_Init", (REPO_ROOT / "Core" / "Src" / "main.c").read_text())
+        logger = (REPO_ROOT / "App" / "Src" / "sd_logger.c").read_text()
+        priority = int(re.search(r"#define SD_THREAD_PRIORITY (\d+)u", logger).group(1))
+        usb = (REPO_ROOT / "USBX" / "App" / "app_usbx_device.h").read_text()
+        self.assertGreater(priority, int(re.search(r"UX_DEVICE_APP_THREAD_PRIO +(\d+)", usb).group(1)))
+        body = logger[logger.index("void sd_logger_thread_body(void)"):]
+        self.assertLess(body.index("tx_thread_priority_change"), body.index("for (;;)"))
 
     def test_fits_the_bootloader_sector(self):
         ld = (HW / "hwtest.ld").read_text()

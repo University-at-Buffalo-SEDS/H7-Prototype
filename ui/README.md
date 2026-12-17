@@ -30,30 +30,32 @@ h7-ui --port /dev/cu.usbmodem1234       # preselect the port and connect
 h7-ui --encrypt --key-file ../config/dev_e2e.key
 ```
 
-- **Top bar**: port list (the H7 Prototype is highlighted), connect/disconnect,
-  auto-reconnect, encryption toggle + key file, link state and stats (frames
-  rx/tx, KB/s, CRC errors, bad headers, discarded bytes).
-- **Status panel** (left): every H7_STATUS field (slot, versions as
-  major.minor.patch.build, flags, temperatures, heap, uptime, USB counters,
-  reset reason).
-- **Live data**: 4-channel H7_ADC_SAMPLES scrolling plot with per-channel
-  enable and numeric readouts.
-- **LEDs**: LED1..LED9 grouped as the RGB LEDs D2/D11/D12, SET, built-in
-  patterns 0..4 (period / repeat), a sequence editor (add, remove, reorder,
-  save/load JSON, up to 64 steps), PLAY_SEQUENCE, STOP and H7_LED_STATE.
-- **DAC**: both channels, waveform/amplitude/offset/frequency/duty, Apply,
+The window follows the SEDS ground station, the HTFP UI and FlightForge: the
+colours and sizes in `src/theme.rs` are theirs and should stay equal to them
+(the thermocouple board's UI has the same file). Pages are in a rail on the
+left, or in a row of tabs when the window is narrower than 900 points.
+
+Above every page are the port, Connect / Disconnect, badges (link, status age,
+firmware on trial, capture, recording, update) and the last error.
+
+- **Live**: the four H7_ADC_SAMPLES channels with minimum and maximum, and a
+  chart of the last 5 s to 2 min.
+- **Capture**: H7_CAPTURE_STATUS; start / stop with channels, rate, duration,
+  decimation, SD card / this computer / board settings, and label; recording to
+  CSV and/or raw `.bin`; a chart of the newest H7_ADC_BLOCK data. Gaps come
+  from `first_frame_index`.
+- **LEDs**: what LED1..LED9 (D2, D11, D12) show now, set them, play a built-in
+  pattern, or edit and play a sequence of up to 64 steps (export / import JSON).
+- **DAC**: waveform, amplitude, offset, frequency and duty of both channels, and
   H7_DAC_STATUS.
-- **Capture**: start/stop with channel mask, rate, duration, decimation,
-  flags (to SD / stream to host / use config defaults), label; H7_CAPTURE_STATUS
-  (ring fill, drops, SD written); H7_ADC_BLOCK gap detection from
-  `first_frame_index`; plot of the most recent N seconds; recording to CSV
-  and/or raw `.bin`.
-- **Config**: fetch (system op 4), edit every H7_CONFIG field with range
-  checks from protocol.md, send H7_CONFIG_SET, compare with the board's echo.
-- **System**: reboot, reboot into recovery, request status/config, restore
-  defaults, remount SD, confirm image (destructive ops need a second click).
-- **Firmware update**: see OTA below; progress bar, rate, retries, cancel.
-- **Console** (bottom): firmware `A7 7A` log lines and host messages.
+- **Settings**: every H7_CONFIG field, with the range checks of protocol.md. A
+  field that differs from the board shows the board's value beside it. Settings
+  from the board do not overwrite unsaved changes.
+- **System**: refresh, remount SD, confirm firmware; restore defaults, reboot and
+  reboot to recovery need a second press. Automatic reconnect, encryption and
+  key file (change them while disconnected), link counters, all of H7_STATUS.
+- **Update**: see OTA below; progress, rate, retries, cancel.
+- **Console**: firmware `A7 7A` log lines and host messages.
 
 All serial and SEDSnet work happens on one background thread (`worker.rs`)
 that pumps the router every ~5 ms. The GUI talks to it through channels.
@@ -124,8 +126,8 @@ failed or rollback).
 
 The firmware, when built with encryption, uses SEDSnet E2E mode `FORCE_ALL`
 with key id `0x48370001` and a 32-byte key read from a file of 64 hex
-characters (default `config/dev_e2e.key`). With `--encrypt` (or the GUI
-toggle) the host configures its router the same way:
+characters (default `config/dev_e2e.key`). With `--encrypt` (or
+Encryption on the GUI's System page) the host configures its router the same way:
 
 ```rust
 sedsnet::crypto::register_software_key(0x4837_0001, &key)?;
@@ -170,6 +172,7 @@ src/serial.rs      serial port listing / transport (pty fallback)
 src/capture.rs     ADC block gap tracker, CSV/.bin recorder
 src/worker.rs      background I/O thread used by the GUI
 src/display.rs     text formatting shared by CLI and GUI
+src/theme.rs       colours, sizes and widgets shared with the other SEDS UIs
 src/cli.rs, src/gui.rs, src/main.rs   binary
 tests/ota_integration.rs  fake board (second SEDSnet router) over an in-memory link
 tests/cli_pty.rs          runs the real binary (status, ota) over a pseudo-terminal

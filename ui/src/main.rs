@@ -2,6 +2,7 @@
 
 mod cli;
 mod gui;
+mod theme;
 
 use clap::Parser;
 

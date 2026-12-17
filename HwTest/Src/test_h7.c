@@ -30,7 +30,7 @@ static void march(hwt_fault_t *f, uintptr_t base, uint32_t bytes)
     }
 }
 
-static void test_internal_ram(void)
+static bool test_internal_ram(bool report)
 {
     extern uint32_t __hwt_free_ram, _estack;
     __HAL_RCC_BKPRAM_CLKAM_ENABLE();
@@ -50,22 +50,28 @@ static void test_internal_ram(void)
         {"SRAM4", 0x38000000u, 16u * 1024u},
         {"backup SRAM", 0x38800000u, 4u * 1024u},
     };
+    bool ok = true;
     SCB_DisableDCache(); /* test the cells, not the cache */
     for (unsigned i = 0; i < sizeof(blocks) / sizeof(blocks[0]); ++i) {
         hwt_fault_t f = {0};
         march(&f, blocks[i].base, blocks[i].bytes);
+        ok = ok && f.errors == 0u;
+        if (!report && f.errors == 0u) continue;
         hwt_check_faults(&f, false, blocks[i].name);
         hwt_info("%lu KiB at 0x%08lX", (unsigned long)(blocks[i].bytes / 1024u), (unsigned long)blocks[i].base);
     }
     SCB_EnableDCache();
+    return ok;
 }
 
-static void test_crypto(void)
+static bool test_crypto(bool report)
 {
     MX_CRC_Init();
     static uint8_t digits[] = "123456789";
     const uint32_t crc = HAL_CRC_Calculate(&hcrc, (uint32_t *)digits, 9u);
-    hwt_check(hwt_mx_ok() && crc == 0x0376E6E7u, "CRC unit: 0x%08lX (expected 0x0376E6E7)", (unsigned long)crc);
+    const bool crc_good = hwt_mx_ok() && crc == 0x0376E6E7u;
+    if (report || !crc_good)
+        hwt_check(crc_good, "CRC unit: 0x%08lX (expected 0x0376E6E7)", (unsigned long)crc);
 
     MX_HASH_Init();
     hhash.Init.DataType = HASH_DATATYPE_8B;
@@ -76,8 +82,8 @@ static void test_crypto(void)
     uint8_t digest[32] __attribute__((aligned(4))) = {0};
     const bool hash_ok = HAL_HASH_Init(&hhash) == HAL_OK &&
                          HAL_HASHEx_SHA256_Start(&hhash, abc, 3u, digest, 100u) == HAL_OK;
-    hwt_check(hwt_mx_ok() && hash_ok && memcmp(digest, abc_sha256, sizeof(digest)) == 0,
-              "HASH unit: SHA-256 test vector");
+    const bool hash_good = hwt_mx_ok() && hash_ok && memcmp(digest, abc_sha256, sizeof(digest)) == 0;
+    if (report || !hash_good) hwt_check(hash_good, "HASH unit: SHA-256 test vector");
 
     /* FIPS-197 appendix C.1 (AES-128). */
     static uint32_t key[4] = {0x00010203u, 0x04050607u, 0x08090A0Bu, 0x0C0D0E0Fu};
@@ -93,7 +99,13 @@ static void test_crypto(void)
     c.pKey = key;
     const bool aes_ok = cfg_ok && HAL_CRYP_SetConfig(&hcryp, &c) == HAL_OK &&
                         HAL_CRYP_Encrypt(&hcryp, plain, 4u, cipher, 100u) == HAL_OK;
-    hwt_check(hwt_mx_ok() && aes_ok && memcmp(cipher, expected, sizeof(cipher)) == 0, "CRYP unit: AES-128 test vector");
+    const bool cryp_good = hwt_mx_ok() && aes_ok && memcmp(cipher, expected, sizeof(cipher)) == 0;
+    if (report || !cryp_good) hwt_check(cryp_good, "CRYP unit: AES-128 test vector");
+    return crc_good && hash_good && cryp_good;
+}
+
+static void test_rng(void)
+{
 
     RCC_OscInitTypeDef osc = {0};
     osc.OscillatorType = RCC_OSCILLATORTYPE_HSI48;
@@ -104,6 +116,44 @@ static void test_crypto(void)
     const bool rng_ok = hsi48 && HAL_RNG_GenerateRandomNumber(&hrng, &a) == HAL_OK &&
                         HAL_RNG_GenerateRandomNumber(&hrng, &b) == HAL_OK;
     hwt_check(hwt_mx_ok() && rng_ok && a != b, "RNG: 0x%08lX, 0x%08lX", (unsigned long)a, (unsigned long)b);
+}
+
+/* This image, read from internal flash past the caches. */
+static uint32_t image_sum(void)
+{
+    uint32_t sum = 0;
+    SCB_CleanInvalidateDCache();
+    for (uint32_t a = 0x08000000u; a < 0x08020000u; a += 4u) sum = (sum << 1 | sum >> 31) ^ *(const volatile uint32_t *)a;
+    return sum;
+}
+
+/* Same checks at each core clock, slowest first, up to the firmware's 520 MHz
+ * (the bus clocks follow at their usual ratios). */
+static void clock_sweep(void)
+{
+    static const struct {
+        uint16_t n, p;
+    } steps[] = {{40, 4}, {40, 2}, {40, 1}, {60, 1}, {80, 1}, {96, 1}, {104, 1}};
+    const unsigned count = sizeof(steps) / sizeof(steps[0]);
+    uint32_t sum = 0;
+    bool ok = true;
+    for (unsigned i = 0; ok && i < count; ++i) {
+        const uint32_t khz = 5000u * steps[i].n / steps[i].p;
+        hwt_sweep_step(khz, false);
+        ok = hwt_core_clock(steps[i].n, steps[i].p);
+        if (!ok) {
+            hwt_check(false, HWT_MHZ_FMT ": PLL1 does not start", HWT_MHZ(khz));
+            break;
+        }
+        const uint32_t now = image_sum();
+        if (i == 0u) sum = now;
+        const bool flash = now == sum, ram = test_internal_ram(false), units = test_crypto(false);
+        ok = hwt_check(flash && ram && units, HWT_MHZ_FMT ": internal flash %s, internal RAM %s, CRC/HASH/AES %s",
+                       HWT_MHZ(khz), flash ? "ok" : "BAD", ram ? "ok" : "BAD", units ? "ok" : "BAD");
+        if (ok) hwt_sweep_passed(khz);
+    }
+    hwt_sweep_step(0u, false);
+    if (!ok) (void)hwt_check(hwt_core_clock(104u, 1u), "back to 520 MHz");
 }
 
 void test_h7_run(void)
@@ -123,8 +173,11 @@ void test_h7_run(void)
               "core supply: SMPS on, LDO off (PWR_CR3 0x%08lX)", (unsigned long)PWR->CR3);
     hwt_check(__HAL_PWR_GET_FLAG(PWR_FLAG_ACTVOSRDY) != 0u, "core voltage ready");
 
-    test_internal_ram();
-    test_crypto();
+    if (hwt_clock_ok()) clock_sweep();
+    else hwt_skip("clock sweep not run: the 25 MHz oscillator is not running");
+    (void)test_internal_ram(true);
+    (void)test_crypto(true);
+    test_rng();
 
     MX_DTS_Init();
     int32_t temperature = 0;

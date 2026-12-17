@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -75,6 +76,20 @@ class RegenerationSafety(unittest.TestCase):
         self.assertEqual(diffs, [], "H7-Prototype.ioc and tools/gen_ioc.py disagree")
         self.assertEqual(sorted(v for k, v in gen.items() if re.match(r"^Mcu\.IP\d+$", k)),
                          sorted(v for k, v in ioc.items() if re.match(r"^Mcu\.IP\d+$", k)))
+
+
+class TestExternalReference(unittest.TestCase):
+    def test_nothing_uses_vrefbuf(self):
+        """U2 (REF3430) drives VREF+. The MCU's own reference buffer (VREFBUF)
+        drives the same pin, so enabling it would damage the board."""
+        banned = re.compile(r"VREFBUF|RCC_VREF_CLK|RCC_APB4(?:LP)?ENR_VREF|APB4_GRP1_PERIPH_VREF|0x58003C0", re.IGNORECASE)
+        files = [Path(ROOT) / "H7-Prototype.ioc"]
+        for folder in ("App", "Core", "Bootloader", "HwTest", "FileX", "USBX", "AZURE_RTOS", "cmake"):
+            files += [f for f in (Path(ROOT) / folder).rglob("*") if f.suffix in (".c", ".h", ".cpp", ".s", ".txt", ".cmake")]
+        self.assertGreater(len(files), 50)
+        used = [f"{f.relative_to(Path(ROOT))}:{n}" for f in files
+                for n, line in enumerate(f.read_text(errors="replace").splitlines(), 1) if banned.search(line)]
+        self.assertEqual(used, [])
 
 
 if __name__ == "__main__":

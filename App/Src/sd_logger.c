@@ -45,6 +45,7 @@
 #define SD_CARD_DET_PRESENT_LEVEL GPIO_PIN_RESET
 #endif
 
+#define SD_THREAD_PRIORITY 12u
 #define SD_MOUNT_RETRY_MS 1000u
 #define SD_IDLE_POLL_MS 20u
 #define SD_DEBOUNCE_SAMPLES 3u
@@ -417,6 +418,13 @@ static bool service_session(void)
 
 void sd_logger_thread_body(void)
 {
+    /* The HAL busy-waits while it initialises a card, for a long time when the
+     * card is faulty. Run below every other thread so that this can only delay
+     * the logger: the generated priority is the USB device thread's, which has
+     * no time slice and would never get to start USB. */
+    UINT old_priority;
+    (void)tx_thread_priority_change(tx_thread_identify(), SD_THREAD_PRIORITY, &old_priority);
+
     uint32_t next_mount = 0u;
     uint32_t next_free = 0u;
     unsigned stable = 0u;
