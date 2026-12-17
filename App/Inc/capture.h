@@ -27,5 +27,6 @@ void sd_logger_thread_body(void);
 bool sd_logger_card_present(void);
 bool sd_logger_mounted(void);
 uint32_t sd_logger_free_kib(void);
+uint32_t sd_logger_bus_khz(void);
 /* Ask the SD thread to unmount + remount (system command 6). */
 void sd_logger_request_remount(void);

@@ -30,20 +30,21 @@ class TestList(unittest.TestCase):
     def test_same_names_everywhere(self):
         cmake = re.search(r"set\(H7_HWTEST_NAMES ([^)]*)\)", (HW / "CMakeLists.txt").read_text()).group(1).split()
         main = (HW / "Src" / "main.c").read_text()
-        guards = re.findall(r'#if HWTEST_(\w+)\n    \{"(\w+)"', main)
+        guards = re.findall(r'#if HWTEST_(\w+)\n    \{"([\w-]+)"', main)
         self.assertEqual(tuple(cmake), hwtest.NAMES)
         self.assertEqual(tuple(name for _, name in guards), hwtest.NAMES)
-        self.assertTrue(all(guard == name.upper() for guard, name in guards))
+        self.assertTrue(all(guard == name.upper().replace("-", "_") for guard, name in guards))
 
     def test_selection(self):
         self.assertEqual(hwtest.select(["flash", "ram"], False), ["ram", "flash"])  # firmware order
         every = hwtest.select([], True)
-        self.assertEqual([n for n in hwtest.NAMES if n not in every], ["usb", "uart", "loop"])
+        self.assertEqual([n for n in hwtest.NAMES if n not in every], ["led-fun", "usb", "uart", "loop"])
+        self.assertEqual(hwtest.select(["led-fun"], False), ["led-fun"])
         self.assertIn("usb", hwtest.select(["usb"], True))
         without_sd = hwtest.select([], False, all_but_sd=True)
         self.assertEqual(without_sd, [name for name in every if name != "sd"])
         self.assertIn("sd", every)
-        self.assertEqual(hwtest.select([], False, full=True), list(hwtest.NAMES))
+        self.assertEqual(hwtest.select([], False, full=True), [n for n in hwtest.NAMES if n != "led-fun"])
         self.assertEqual(len(hwtest.needs(["uart", "ram"])), 1)
 
     def test_help_lists_every_test(self):
@@ -83,24 +84,45 @@ class FirmwareSources(unittest.TestCase):
         bus = "".join((REPO_ROOT / "Bootloader" / f).read_text() for f in ("memory_bus.h", "memory_bus.c"))
         define = lambda name: int(re.search(rf"#define {name} (\d+)u", source + bus).group(1))
         kernel = {"D1HCLK": 260000, "PLL2": 200000}
-        steps = [(int(khz), src, int(div)) for khz, src, div in
-                 re.findall(r"\{(\d+)u, RCC_OSPICLKSOURCE_(\w+), (\d+)u\}", source)]
-        for khz, src, div in steps:
-            self.assertEqual(khz, kernel[src] // div)
+        steps = []
+        for khz, src, div, pll2n in re.findall(r"\{(\d+)u, RCC_OSPICLKSOURCE_(\w+), (\d+)u, (\w+)\}", source):
+            n = 80 if pll2n == "PLL2N" else int(pll2n.rstrip("u"))
+            self.assertEqual(int(khz), (5000 * n // 2 if src == "PLL2" else kernel[src]) // int(div))
+            steps.append((int(khz), src, int(div)))
+        self.assertEqual(define("PLL2N"), 80)
         self.assertEqual(steps, sorted(steps))
-        self.assertEqual(steps[-1][0], 100000)
+        self.assertIn((define("MEMORY_BUS_MAX_KHZ"), "PLL2", define("MEMORY_BUS_MAX_PRESCALER")), steps)
+        self.assertEqual(define("MEMORY_BUS_MAX_KHZ"), 100000)  # what the STM32H735 is rated for
         self.assertEqual(re.findall(r"OspiClockSelection = RCC_OSPICLKSOURCE_(\w+);", octospi), ["D1HCLK"] * 2)
         self.assertEqual(re.findall(r"ClockPrescaler = (\d+);", octospi), [str(steps[define("FIRMWARE_STEP")][2])] * 2)
         self.assertEqual(steps[define("FIRMWARE_STEP")][0], define("MEMORY_BUS_KHZ"))
-        self.assertEqual(steps[define("FAST_STEP")], (define("MEMORY_BUS_FAST_KHZ"), "D1HCLK", define("FAST_PRESCALER")))
+        self.assertEqual(steps[define("FAST_STEP")], (define("MEMORY_BUS_FAST_KHZ"), "D1HCLK", define("MEMORY_BUS_FAST_PRESCALER")))
         self.assertIn(f"hospi2.Init.Refresh = {define('RAM_REFRESH')};", octospi)
         self.assertIn(f"hospi1.Init.ChipSelectHighTime = {define('FLASH_CSHT')};", octospi)
 
-    def test_core_clock_sweep_ends_at_the_firmware_clock(self):
+    def test_bus_sweeps_rise(self):
+        """Every bus goes from slow to the most its parts support."""
+        io = (HW / "Src" / "test_io.c").read_text()
+        analog = (HW / "Src" / "test_analog.c").read_text()
+        sd = [(int(k), int(d)) for k, d in re.findall(r"\{(\d+)u, (\d+)u\}", re.search(r"khz, div;\s*\} steps\[\] = \{(.*)\};", io).group(1))]
+        for khz, div in sd:
+            self.assertEqual(khz, 200000 // (2 * div))
+        can = [tuple(map(int, row)) for row in re.findall(r"\{(\d+)u, (\d+)u, (\d+)u, (\d+)u\}", io)]
+        for kbit, prescaler, seg1, seg2 in can:
+            self.assertEqual(kbit * prescaler * (1 + seg1 + seg2), 25000)
+        rates = lambda name, text: [int(v) for v in re.findall(r"\d+", re.search(rf"{name}\[\] = \{{(.*?)\}}", text).group(1))]
+        uart = rates("bauds", io)
+        adc, dac = (rates("rates", part) for part in analog.split("static void dac_rate_sweep")[:2])
+        for steps, last in ((sd, (50000, 2)), (can, (5000, 1, 3, 1)), (uart, 130000000 // 8), (adc, 80000), (dac, 1000000)):
+            self.assertGreater(len(steps), 2)
+            self.assertEqual(steps, sorted(steps))
+            self.assertEqual(steps[-1], last)
+
+    def test_core_clock_sweep_ends_at_the_maximum(self):
         steps = re.search(r"steps\[\] = \{(.*)\};", (HW / "Src" / "test_h7.c").read_text()).group(1)
         mhz = [5 * int(n) // int(p) for n, p in re.findall(r"\{(\d+), (\d+)\}", steps)]
         self.assertEqual(mhz, sorted(mhz))
-        self.assertEqual((mhz[0], mhz[-1]), (50, 520))
+        self.assertEqual((mhz[0], *mhz[-2:]), (50, 520, 550))
         self.assertTrue(all(5 * int(n) >= 192 for n, _ in re.findall(r"\{(\d+), (\d+)\}", steps)))  # wide VCO range
 
     def test_application_boots_without_an_sd_card(self):

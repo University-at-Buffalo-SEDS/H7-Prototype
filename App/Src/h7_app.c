@@ -12,6 +12,7 @@
 #include "h7_storage.h"
 #include "h7_telemetry.h"
 #include "launchcore/metadata.h"
+#include "h7_memory_speed.h"
 #include "launchcore/storage.h"
 #include "launchcore/update.h"
 #include "leds.h"
@@ -199,6 +200,10 @@ static void publish_status(void)
     put_u32(s + 48, ts.usb_rx_errors);
     put_u32(s + 52, s_reset_reason);
     put_u32(s + 56, sd_logger_free_kib());
+    s[60] = (uint8_t)((h7_memory_khz(OCTOSPI1) + 500u) / 1000u);
+    s[61] = (uint8_t)((h7_memory_khz(OCTOSPI2) + 500u) / 1000u);
+    s[62] = sd_logger_mounted() ? (uint8_t)(sd_logger_bus_khz() / 1000u) : 0u;
+    s[63] = (uint8_t)(HAL_RCC_GetSysClockFreq() / 5000000u);
     (void)h7_tel_publish_bytes(SEDS_DT_H7_STATUS, s, sizeof(s));
 }
 

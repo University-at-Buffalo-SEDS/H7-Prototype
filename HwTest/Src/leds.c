@@ -1,4 +1,4 @@
-/* LED engine (software PWM on all nine channels from TIM7) and the leds test. */
+/* LED engine (software PWM on all nine channels from TIM7), the leds test and led-fun. */
 #include "hwtest.h"
 
 extern volatile uint32_t g_hwt_alive_ms;
@@ -23,6 +23,7 @@ static const led_t s_leds[HWT_LED_COUNT] = {
 };
 
 #define PWM_STEP_HZ 25600u /* 128 steps: 200 Hz */
+#define BLINK_MS 250u
 #define UNICORN_LAPS 5u
 #define RANDOM_STEP_MS 50u
 #define RANDOM_MS 30000u
@@ -120,16 +121,22 @@ void test_leds_run(void)
     }
     hwt_leds_start();
 
-    hwt_info("watch the LEDs: one channel at a time, in this order");
+    hwt_info("watch the LEDs: each colour blinks once, in this order");
     for (unsigned i = 0; i < HWT_LED_COUNT; ++i) {
         uint8_t duty[HWT_LED_COUNT] = {0};
         duty[i] = HWT_LED_FULL;
         hwt_leds_set(duty);
-        hwt_doing("lit: %s", s_leds[i].name);
-        HAL_Delay(700u);
+        hwt_doing("blink: %s", s_leds[i].name);
+        HAL_Delay(BLINK_MS);
+        duty[i] = 0u;
+        hwt_leds_set(duty);
+        HAL_Delay(BLINK_MS);
     }
+}
 
-    hwt_info("now all three LEDs together, fading up and down through every colour");
+void test_led_fun_run(void)
+{
+    hwt_info("all three LEDs together, fading up and down through every colour");
     for (unsigned colour = 0; colour < HWT_COLOUR_COUNT; ++colour) {
         hwt_doing("breathing: %s", hwt_colour_name(colour));
         const uint32_t start = HAL_GetTick();

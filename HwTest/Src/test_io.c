@@ -48,32 +48,47 @@ void test_sd_run(void)
                    "card initialises on the 4-bit bus (HAL error 0x%08lX)", (unsigned long)hsd1.ErrorCode))
         return;
     hwt_info("%lu MiB", (unsigned long)(info.LogBlockNbr / 2048u));
+    const uint32_t block = info.LogBlockNbr - SD_BLOCKS; /* the last 4 KiB, put back afterwards */
 
     static uint8_t saved[SD_BLOCKS * 512u] __attribute__((aligned(32)));
     static uint8_t data[SD_BLOCKS * 512u] __attribute__((aligned(32)));
     static uint8_t back[SD_BLOCKS * 512u] __attribute__((aligned(32)));
-    bool ok = true;
-    hwt_doing("reading the first 1 MiB");
-    const uint32_t t0 = HAL_GetTick();
-    for (uint32_t i = 0; ok && i < 256u; ++i) {
-        ok = sd_read(back, i * SD_BLOCKS, SD_BLOCKS);
-        hwt_alive();
-    }
-    const uint32_t ms = HAL_GetTick() - t0;
-    if (!hwt_check(ok, "read the first 1 MiB (HAL error 0x%08lX)", (unsigned long)hsd1.ErrorCode)) return;
-    hwt_info("%lu kB/s", (unsigned long)(1048576u / (ms + 1u)));
-
-    /* Write test on the last 4 KiB, put back afterwards. */
-    const uint32_t block = info.LogBlockNbr - SD_BLOCKS;
     if (!hwt_check(sd_read(saved, block, SD_BLOCKS), "save the last 4 KiB")) return;
     for (uint32_t i = 0; i < sizeof(data); i += 4u) {
         const uint32_t v = hwt_pattern(i);
         memcpy(&data[i], &v, 4u);
     }
-    hwt_doing("writing and reading back the last 4 KiB");
-    const bool written = sd_write(data, block, SD_BLOCKS) && sd_read(back, block, SD_BLOCKS);
-    hwt_check(written && memcmp(data, back, sizeof(data)) == 0, "write and verify 4 KiB (HAL error 0x%08lX)",
-              (unsigned long)hsd1.ErrorCode);
+    /* SDMMC clock = PLL2R (200 MHz) / (2 x div). 50 MHz (High Speed) is the most
+     * without 1.8 V signalling, which this board does not have. */
+    static const struct {
+        uint32_t khz, div;
+    } steps[] = {{5000u, 20u}, {12500u, 8u}, {25000u, 4u}, {50000u, 2u}};
+    bool ok = true;
+    for (unsigned s = 0; ok && s < sizeof(steps) / sizeof(steps[0]); ++s) {
+        const uint32_t khz = steps[s].khz;
+        hwt_doing(HWT_MHZ_FMT ": reading 1 MiB, writing 4 KiB", HWT_MHZ(khz));
+        hwt_sweep_step(khz, false);
+        if (khz > 25000u && HAL_SD_ConfigSpeedBusOperation(&hsd1, SDMMC_SPEED_MODE_HIGH) != HAL_OK) {
+            hwt_warn("this card has no High Speed mode; the bus stays at 25 MHz");
+            break;
+        }
+        /* Flow control: an interrupt may hold up this polled transfer. */
+        MODIFY_REG(SDMMC1->CLKCR, SDMMC_CLKCR_CLKDIV, steps[s].div | SDMMC_CLKCR_HWFC_EN);
+        const uint32_t t0 = HAL_GetTick();
+        for (uint32_t i = 0; ok && i < 256u; ++i) {
+            ok = sd_read(back, i * SD_BLOCKS, SD_BLOCKS);
+            hwt_alive();
+        }
+        const uint32_t ms = HAL_GetTick() - t0;
+        for (uint32_t i = 0; i < sizeof(data); ++i) data[i] = (uint8_t)~data[i]; /* another pattern each time */
+        ok = ok && sd_write(data, block, SD_BLOCKS) && sd_read(back, block, SD_BLOCKS) &&
+            memcmp(data, back, sizeof(data)) == 0;
+        hwt_check(ok, HWT_MHZ_FMT ": read 1 MiB at %lu kB/s, write and verify 4 KiB (HAL error 0x%08lX)", HWT_MHZ(khz),
+                  (unsigned long)(1048576u / (ms + 1u)), (unsigned long)hsd1.ErrorCode);
+        if (ok) hwt_sweep_passed(khz);
+    }
+    hwt_sweep_step(0u, false);
+    if (!ok) MODIFY_REG(SDMMC1->CLKCR, SDMMC_CLKCR_CLKDIV, steps[0].div);
     hwt_doing("putting the original data back");
     const bool restored = sd_write(saved, block, SD_BLOCKS) && sd_read(back, block, SD_BLOCKS);
     hwt_check(restored && memcmp(saved, back, sizeof(saved)) == 0, "put the original data back");
@@ -81,18 +96,35 @@ void test_sd_run(void)
 
 /* ------------------------------------------------------------------ CAN */
 
-static bool can_start(uint32_t mode)
+/* Data phase rates from the 25 MHz FDCAN clock. 5 Mbit/s is the most the
+ * transceiver (U10, TCAN332G) supports; the arbitration phase stays at 1 Mbit/s. */
+static const struct {
+    uint32_t kbit, prescaler, seg1, seg2;
+} s_can_steps[] = {{500u, 2u, 19u, 5u}, {1000u, 1u, 19u, 5u}, {2500u, 1u, 7u, 2u}, {5000u, 1u, 3u, 1u}};
+#define CAN_STEPS (sizeof(s_can_steps) / sizeof(s_can_steps[0]))
+
+static bool can_start(uint32_t mode, unsigned step)
 {
     if (hfdcan1.State == HAL_FDCAN_STATE_BUSY) (void)HAL_FDCAN_Stop(&hfdcan1);
     hfdcan1.Init.Mode = mode;
     hfdcan1.Init.AutoRetransmission = DISABLE;
+    hfdcan1.Init.FrameFormat = FDCAN_FRAME_FD_BRS;
+    hfdcan1.Init.DataPrescaler = s_can_steps[step].prescaler;
+    hfdcan1.Init.DataTimeSeg1 = s_can_steps[step].seg1;
+    hfdcan1.Init.DataTimeSeg2 = s_can_steps[step].seg2;
+    hfdcan1.Init.DataSyncJumpWidth = hfdcan1.Init.DataTimeSeg2;
+    /* Above 1 Mbit/s a bit comes back through the transceiver after its sample
+     * point: compare it later, by the measured delay. */
+    const bool late = s_can_steps[step].kbit > 1000u;
     return HAL_FDCAN_Init(&hfdcan1) == HAL_OK &&
+           (!late || (HAL_FDCAN_ConfigTxDelayCompensation(&hfdcan1, s_can_steps[step].seg1 + 1u, 0u) == HAL_OK &&
+                      HAL_FDCAN_EnableTxDelayCompensation(&hfdcan1) == HAL_OK)) &&
            HAL_FDCAN_ConfigGlobalFilter(&hfdcan1, FDCAN_ACCEPT_IN_RX_FIFO0, FDCAN_ACCEPT_IN_RX_FIFO0, FDCAN_REJECT_REMOTE,
                                         FDCAN_REJECT_REMOTE) == HAL_OK &&
            HAL_FDCAN_Start(&hfdcan1) == HAL_OK;
 }
 
-static bool can_send(uint8_t data[64])
+static bool can_send(uint8_t data[64], bool fast)
 {
     FDCAN_TxHeaderTypeDef h = {0};
     h.Identifier = 0x7F0u; /* lowest practical priority on a shared bus */
@@ -100,10 +132,39 @@ static bool can_send(uint8_t data[64])
     h.TxFrameType = FDCAN_DATA_FRAME;
     h.DataLength = FDCAN_DLC_BYTES_64;
     h.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
-    h.BitRateSwitch = FDCAN_BRS_OFF;
+    h.BitRateSwitch = fast ? FDCAN_BRS_ON : FDCAN_BRS_OFF;
     h.FDFormat = FDCAN_FD_CAN;
     h.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
     return HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &h, data) == HAL_OK;
+}
+
+/* One frame through the transceiver, all at 1 Mbit/s as the boards use it, or
+ * with a faster data phase. */
+static bool can_on_bus(uint8_t tx[64], unsigned step, bool fast, bool *acked)
+{
+    const unsigned long kbit = fast ? s_can_steps[step].kbit : 1000u;
+    hwt_doing("%lu kbit/s: 64-byte frame on the bus", kbit);
+    FDCAN_ProtocolStatusTypeDef ps = {0};
+    bool ok = can_start(FDCAN_MODE_NORMAL, step);
+    HAL_Delay(2u);
+    (void)HAL_FDCAN_GetProtocolStatus(&hfdcan1, &ps); /* clears the last error */
+    ok = ok && can_send(tx, fast);
+    HAL_Delay(10u);
+    ok = ok && HAL_FDCAN_GetProtocolStatus(&hfdcan1, &ps) == HAL_OK;
+    *acked = (FDCAN1->TXBTO & 1u) != 0u;
+    /* After a fast data phase the controller reports the missing acknowledge in
+     * the data phase's error code. */
+    const uint32_t codes[2] = {ps.LastErrorCode, ps.DataLastErrorCode};
+    bool no_ack = false;
+    for (unsigned i = 0; i < 2u; ++i) {
+        no_ack = no_ack || codes[i] == FDCAN_PROTOCOL_ERROR_ACK;
+        ok = ok && (codes[i] == FDCAN_PROTOCOL_ERROR_ACK || codes[i] == FDCAN_PROTOCOL_ERROR_NONE ||
+                    codes[i] == FDCAN_PROTOCOL_ERROR_NO_CHANGE);
+    }
+    ok = ok && (*acked || no_ack);
+    return hwt_check(ok, "%s at %lu kbit/s on the bus: %s (error codes %lu, %lu)", fast ? "data phase" : "whole frame", kbit,
+                     !ok ? "corrupted" : *acked ? "acknowledged by another node" : "correct, nobody there to acknowledge",
+                     (unsigned long)ps.LastErrorCode, (unsigned long)ps.DataLastErrorCode);
 }
 
 void test_can_run(void)
@@ -139,27 +200,23 @@ void test_can_run(void)
     uint8_t tx[64], rx[64] = {0};
     for (unsigned i = 0; i < 64u; ++i) tx[i] = (uint8_t)(i * 37u + 5u);
     MX_FDCAN1_Init();
-    bool ok = hwt_mx_ok() && can_start(FDCAN_MODE_INTERNAL_LOOPBACK) && can_send(tx);
+    bool ok = hwt_mx_ok() && can_start(FDCAN_MODE_INTERNAL_LOOPBACK, CAN_STEPS - 1u) && can_send(tx, true);
     const uint32_t t0 = HAL_GetTick();
     while (ok && HAL_FDCAN_GetRxFifoFillLevel(&hfdcan1, FDCAN_RX_FIFO0) == 0u)
         if (HAL_GetTick() - t0 > 50u) ok = false;
     FDCAN_RxHeaderTypeDef h;
     ok = ok && HAL_FDCAN_GetRxMessage(&hfdcan1, FDCAN_RX_FIFO0, &h, rx) == HAL_OK && memcmp(tx, rx, sizeof(tx)) == 0;
-    hwt_check(ok, "controller loopback, 64-byte CAN FD frame");
+    hwt_check(ok, "controller loopback, 64-byte CAN FD frame at 5 Mbit/s");
 
     /* On the real bus. Alone, the only possible error is a missing acknowledge;
      * anything else means our own bits did not come back. */
-    FDCAN_ProtocolStatusTypeDef ps = {0};
-    ok = can_start(FDCAN_MODE_NORMAL);
-    HAL_Delay(2u);
-    (void)HAL_FDCAN_GetProtocolStatus(&hfdcan1, &ps); /* clears the last error */
-    ok = ok && can_send(tx);
-    HAL_Delay(10u);
-    ok = ok && HAL_FDCAN_GetProtocolStatus(&hfdcan1, &ps) == HAL_OK;
-    const bool acked = (FDCAN1->TXBTO & 1u) != 0u;
-    hwt_check(ok && (acked || ps.LastErrorCode == FDCAN_PROTOCOL_ERROR_ACK), "frame sent on the bus at 1 Mbit/s: %s (error code %lu)",
-              acked ? "acknowledged by another node" : ps.LastErrorCode == FDCAN_PROTOCOL_ERROR_ACK
-                  ? "correct, nobody there to acknowledge" : "corrupted", (unsigned long)ps.LastErrorCode);
+    bool acked = false;
+    if (can_on_bus(tx, 1u, false, &acked) && acked) {
+        hwt_warn("other nodes are on the bus: the faster data rates are not tried, they would disturb them");
+    } else {
+        for (unsigned s = 0; s < CAN_STEPS && can_on_bus(tx, s, true, &acked); ++s) {
+        }
+    }
     (void)HAL_FDCAN_Stop(&hfdcan1);
     (void)HAL_FDCAN_DeInit(&hfdcan1);
 }
@@ -244,19 +301,35 @@ void test_uart_run(void)
     hwt_info("put a jumper across J10 pins 1 and 2 (UART4 RX and TX)");
     MX_UART4_Init();
     if (!hwt_check(hwt_mx_ok(), "UART4 initialises")) return;
-    uint8_t flush;
-    while (HAL_UART_Receive(&huart4, &flush, 1u, 2u) == HAL_OK) {
+    GPIO_InitTypeDef pins = {.Pin = UART4_TX_Pin, .Mode = GPIO_MODE_AF_PP, .Speed = GPIO_SPEED_FREQ_VERY_HIGH,
+                             .Alternate = GPIO_AF8_UART4};
+    HAL_GPIO_Init(UART4_TX_GPIO_Port, &pins);
+    /* The last one is the most the UART can do: its 130 MHz clock / 8. */
+    static const uint32_t bauds[] = {115200u, 460800u, 921600u, 2000000u, 4000000u, 8000000u, 12500000u, 16250000u};
+    bool ok = true;
+    for (unsigned s = 0; ok && s < sizeof(bauds) / sizeof(bauds[0]); ++s) {
+        huart4.Init.BaudRate = bauds[s];
+        huart4.Init.OverSampling = bauds[s] > 2000000u ? UART_OVERSAMPLING_8 : UART_OVERSAMPLING_16;
+        hwt_doing("%lu baud: sending 256 bytes", (unsigned long)bauds[s]);
+        ok = HAL_UART_Init(&huart4) == HAL_OK && HAL_UARTEx_EnableFifoMode(&huart4) == HAL_OK;
+        uint8_t flush;
+        while (ok && HAL_UART_Receive(&huart4, &flush, 1u, 2u) == HAL_OK) {
+        }
+        /* Eight at a time: back to back on the wire, and they fit the FIFO. */
+        unsigned good = 0;
+        for (unsigned i = 0; ok && i < 256u; i += 8u) {
+            uint8_t out[8], in[8];
+            for (unsigned k = 0; k < 8u; ++k) {
+                out[k] = (uint8_t)((i + k) * 167u + 13u);
+                in[k] = (uint8_t)~out[k];
+            }
+            (void)HAL_UART_Transmit(&huart4, out, 8u, 10u);
+            (void)HAL_UART_Receive(&huart4, in, 8u, 10u);
+            for (unsigned k = 0; k < 8u; ++k) good += in[k] == out[k];
+        }
+        ok = hwt_check(good == 256u, "%u of 256 bytes came back at %lu baud%s", good, (unsigned long)bauds[s],
+                       good == 0u && s == 0u ? " (is the jumper fitted?)" : "");
     }
-    hwt_doing("sending 256 bytes");
-    unsigned good = 0;
-    for (unsigned i = 0; i < 256u; ++i) {
-        const uint8_t out = (uint8_t)(i * 167u + 13u);
-        uint8_t in = (uint8_t)~out;
-        if (HAL_UART_Transmit(&huart4, &out, 1u, 10u) == HAL_OK && HAL_UART_Receive(&huart4, &in, 1u, 10u) == HAL_OK &&
-            in == out)
-            good++;
-    }
-    hwt_check(good == 256u, "%u of 256 bytes came back at 115200 baud%s", good, good == 0u ? " (is the jumper fitted?)" : "");
     (void)HAL_UART_DeInit(&huart4);
 }
 

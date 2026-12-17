@@ -45,6 +45,8 @@ INT fx_stm32_sd_init(UINT instance)
 #endif
 
   /* USER CODE BEGIN POST_FX_SD_INIT */
+  extern void sd_logger_bus_speed_up(void);
+  sd_logger_bus_speed_up();
 
   /* USER CODE END POST_FX_SD_INIT */
 

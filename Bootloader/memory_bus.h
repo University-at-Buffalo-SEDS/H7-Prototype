@@ -18,9 +18,16 @@ void memory_bus_read_delay(OCTOSPI_TypeDef *o, uint32_t khz);
  * controllers. Nothing may access the memory of o; leaves mapped mode. */
 void memory_bus_clock(OCTOSPI_TypeDef *o, uint32_t source, uint32_t prescaler, uint32_t khz);
 
-/* The fast clock: HCLK (260 MHz) / 3. The STM32H735 allows 100 MHz, but that
- * needs PLL2, which the application sets up again while it runs from the flash. */
+/* The fast clock: HCLK (260 MHz) / 3. The application starts at this one. */
 #define MEMORY_BUS_FAST_KHZ 86666u
+#define MEMORY_BUS_FAST_PRESCALER 3u
+
+/* The most the STM32H735 is rated for: PLL2R (200 MHz) / 2. The bootloader works at
+ * it but goes back to the fast clock for the jump: the application sets PLL2 up
+ * again at its start, when it already runs from the flash, and then returns to
+ * this clock (App/Src/h7_memory_speed.c). */
+#define MEMORY_BUS_MAX_KHZ 100000u
+#define MEMORY_BUS_MAX_PRESCALER 2u
 
 /* Try the fast clock and keep it if the memory works with room to spare: the
  * data must also be right with the read delay one step shorter and longer.
@@ -32,6 +39,64 @@ void memory_bus_clock(OCTOSPI_TypeDef *o, uint32_t source, uint32_t prescaler, u
  *          with what the slow clock reads, so one of them must hold data */
 uint32_t memory_bus_ram_speed_up(void);
 uint32_t memory_bus_flash_speed_up(uint32_t offset1, uint32_t offset2);
+
+/* The same trial at MEMORY_BUS_MAX_KHZ, for a memory that passed the one above.
+ * Always ends at the fast clock again. */
+bool memory_bus_ram_try_max(void);
+bool memory_bus_flash_try_max(uint32_t offset1, uint32_t offset2);
+
+/* Both memories to the highest clock, after both passed the trial, and back to
+ * the fast one. Both leave mapped mode. */
+bool memory_bus_all_max(void);
+void memory_bus_all_fast(void);
+
+/* "Both memories passed the trial at the highest clock in this start", from the
+ * bootloader to the application in a backup register. take: reads it once, so
+ * that an older bootloader cannot pass on an old result. */
+void memory_bus_max_result_set(bool passed);
+
+static inline bool memory_bus_max_result_take(void)
+{
+    const uint32_t magic = 0x4D423130u;
+    PWR->CR1 |= PWR_CR1_DBP;
+    RCC->APB4ENR |= RCC_APB4ENR_RTCAPBEN;
+    (void)RCC->APB4ENR;
+    const bool passed = RTC->BKP31R == magic;
+    RTC->BKP31R = 0u;
+    return passed;
+}
+
+/* PLL2R runs at 200 MHz, as the application's PeriphCommonClock_Config() sets it. */
+static inline bool memory_bus_pll2_is_ready(void)
+{
+    return (RCC->CR & RCC_CR_PLL2RDY) != 0u && (RCC->PLLCFGR & RCC_PLLCFGR_DIVR2EN) != 0u &&
+           (RCC->PLLCKSELR & RCC_PLLCKSELR_DIVM2) >> RCC_PLLCKSELR_DIVM2_Pos == 5u &&
+           (RCC->PLL2DIVR & RCC_PLL2DIVR_N2) >> RCC_PLL2DIVR_N2_Pos == 80u - 1u &&
+           (RCC->PLL2DIVR & RCC_PLL2DIVR_R2) >> RCC_PLL2DIVR_R2_Pos == 2u - 1u;
+}
+
+/* Times counted in clocks: hospi2.Init.Refresh is 3.8 us at 52 MHz (the chip
+ * allows CS# low for 4 us), hospi1.Init.ChipSelectHighTime 2 clocks at 52 MHz. */
+#define RAM_REFRESH 200u
+#define FLASH_CSHT 2u
+
+static inline uint32_t memory_bus_ram_refresh(uint32_t khz)
+{
+    return RAM_REFRESH * khz / MEMORY_BUS_KHZ;
+}
+
+static inline uint32_t memory_bus_flash_csht(uint32_t khz)
+{
+    return khz <= MEMORY_BUS_KHZ ? FLASH_CSHT : (FLASH_CSHT * khz + MEMORY_BUS_KHZ - 1u) / MEMORY_BUS_KHZ;
+}
+
+/* Which read delays work at the present clock: bit n = delay UNIT n, 0 to 15.
+ * ram: overwrites some of it. flash: the present delay must read right. For the
+ * hardware tests; leaves the delay as it was. */
+uint32_t memory_bus_ram_window(void);
+/* One read delay for the RAM, for the hardware tests. Leaves mapped mode. */
+void memory_bus_ram_delay(uint32_t unit);
+uint32_t memory_bus_flash_window(uint32_t offset1, uint32_t offset2);
 
 typedef enum {
     MEMORY_FLASH_SWITCHED = 0, /* was in SPI mode, now in HyperBus mode */

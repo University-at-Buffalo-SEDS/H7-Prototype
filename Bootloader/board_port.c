@@ -44,6 +44,7 @@ volatile uint32_t g_h7_mx_init_errors;
 volatile uint32_t g_h7_clock_status;
 volatile uint32_t g_h7_flash_state; /* memory_flash_state_t */
 volatile uint32_t g_h7_flash_khz, g_h7_ram_khz; /* bus clocks in use */
+volatile uint32_t g_h7_flash_max_ok, g_h7_ram_max_ok; /* also passed at 100 MHz, for the application */
 
 void Error_Handler(void)
 {
@@ -151,6 +152,16 @@ bool launchcore_board_hyperflash_controller_init(void)
         hb_flash_enter_mmap(); /* sets the read command the trial uses */
         g_h7_flash_khz = memory_bus_flash_speed_up(BOARD_SLOT_A_BASE - BOARD_HYPERFLASH_BASE,
                                                    BOARD_SLOT_B_BASE - BOARD_HYPERFLASH_BASE);
+        g_h7_flash_max_ok = g_h7_flash_khz == MEMORY_BUS_FAST_KHZ &&
+                            memory_bus_flash_try_max(BOARD_SLOT_A_BASE - BOARD_HYPERFLASH_BASE,
+                                                     BOARD_SLOT_B_BASE - BOARD_HYPERFLASH_BASE);
+        /* The RAM was started first (platform_external_ram_init). */
+        const bool both = g_h7_flash_max_ok != 0u && g_h7_ram_max_ok != 0u;
+        memory_bus_max_result_set(both);
+        if (both && memory_bus_all_max()) {
+            g_h7_flash_khz = g_h7_ram_khz = MEMORY_BUS_MAX_KHZ;
+            hb_ram_enter_mmap();
+        }
         hb_flash_exit_mmap();
     }
     return true;
@@ -158,6 +169,7 @@ bool launchcore_board_hyperflash_controller_init(void)
 
 bool launchcore_board_hyperram_controller_init(void)
 {
+    memory_bus_max_result_set(false); /* until both memories have passed */
     const uint32_t errors = g_h7_mx_init_errors;
     MX_OCTOSPI2_Init();
     memory_bus_read_delay(OCTOSPI2, MEMORY_BUS_KHZ);
@@ -170,6 +182,7 @@ bool launchcore_board_hyperram_controller_init(void)
     /* The platform configures and tests it again, at the clock set here. */
     if (hb_ram_configure(NULL) == HB_OK) {
         g_h7_ram_khz = memory_bus_ram_speed_up();
+        g_h7_ram_max_ok = g_h7_ram_khz == MEMORY_BUS_FAST_KHZ && memory_bus_ram_try_max();
         hb_ram_enter_mmap();
         (void)*(volatile uint32_t *)HYPERRAM_MAPPED;
         __DSB();
@@ -294,6 +307,8 @@ bool launchcore_board_recovery_requested(void)
 void launchcore_board_recovery_deinit(void)
 {
     breathe_stop();
+    /* The application starts at the fast clock; the caller maps both memories. */
+    if (g_h7_flash_khz == MEMORY_BUS_MAX_KHZ) memory_bus_all_fast();
     if (!s_uart_ready) return;
     link_flush();
     swd_link_close();

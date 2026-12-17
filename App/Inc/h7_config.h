@@ -15,7 +15,7 @@
 #define H7_CFG_FLAG_CAPTURE_STREAM 0x08u
 
 #define H7_CAPTURE_RATE_MIN_HZ 1u
-#define H7_CAPTURE_RATE_MAX_HZ 50000u /* 4-channel 16-bit scan limit with margin */
+#define H7_CAPTURE_RATE_MAX_HZ 50000u /* four 16-bit channels: 73 clocks each at 25 MHz = 85 kHz at most */
 #define H7_LIVE_RATE_MAX_HZ 200u
 #define H7_STATUS_PERIOD_MIN_MS 100u
 #define H7_STATUS_PERIOD_MAX_MS 10000u

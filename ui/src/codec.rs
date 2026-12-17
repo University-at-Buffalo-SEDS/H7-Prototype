@@ -166,7 +166,12 @@ pub struct H7Status {
     pub usb_rx_errors: u32,
     pub reset_reason: u32,
     pub sd_free_kib: u32,
-    pub reserved: u32,
+    /// Bus clocks in MHz; 0 = not reported (older firmware) or, for the SD card, not mounted.
+    pub flash_mhz: u8,
+    pub ram_mhz: u8,
+    pub sd_mhz: u8,
+    /// CPU clock in units of 5 MHz.
+    pub cpu_5mhz: u8,
 }
 
 impl H7Status {
@@ -193,7 +198,10 @@ impl H7Status {
             usb_rx_errors: r.u32(),
             reset_reason: r.u32(),
             sd_free_kib: r.u32(),
-            reserved: r.u32(),
+            flash_mhz: r.u8(),
+            ram_mhz: r.u8(),
+            sd_mhz: r.u8(),
+            cpu_5mhz: r.u8(),
         })
     }
     pub fn encode(&self) -> Vec<u8> {
@@ -204,7 +212,8 @@ impl H7Status {
         w.u32(self.ext_heap_free_bytes).u32(self.rtos_pool_free_bytes);
         w.f32(self.mcu_temp_c).f32(self.vdda_v);
         w.u32(self.usb_rx_frames).u32(self.usb_tx_frames).u32(self.usb_rx_errors);
-        w.u32(self.reset_reason).u32(self.sd_free_kib).u32(self.reserved);
+        w.u32(self.reset_reason).u32(self.sd_free_kib);
+        w.u8(self.flash_mhz).u8(self.ram_mhz).u8(self.sd_mhz).u8(self.cpu_5mhz);
         w.done()
     }
     pub fn flag(&self, bit: u8) -> bool {
@@ -1047,6 +1056,7 @@ mod tests {
         b[48..52].copy_from_slice(&12u32.to_le_bytes());
         b[52..56].copy_from_slice(&0x0C00_0000u32.to_le_bytes());
         b[56..60].copy_from_slice(&999u32.to_le_bytes());
+        b[60..64].copy_from_slice(&[100, 99, 50, 104]);
         let s = H7Status::decode(&b).unwrap();
         assert_eq!(s.active_slot, 1);
         assert_eq!(s.capture_state, 2);
@@ -1062,6 +1072,7 @@ mod tests {
         assert_eq!((s.usb_rx_frames, s.usb_tx_frames, s.usb_rx_errors), (10, 11, 12));
         assert_eq!(s.reset_reason, 0x0C00_0000);
         assert_eq!(s.sd_free_kib, 999);
+        assert_eq!((s.flash_mhz, s.ram_mhz, s.sd_mhz, s.cpu_5mhz), (100, 99, 50, 104));
         assert!(s.flag(status_flags::SD_PRESENT) && s.flag(status_flags::SD_MOUNTED));
         assert!(s.flag(status_flags::HYPERRAM_OK) && s.flag(status_flags::HYPERFLASH_OK));
         assert!(!s.flag(status_flags::BOOT_PENDING_CONFIRM));

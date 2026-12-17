@@ -57,6 +57,8 @@ void hwt_sweep_passed(uint32_t khz);
 #define HWT_V(mv) ((mv) < 0 ? "-" : ""), (long)(((mv) < 0 ? -(mv) : (mv)) / 1000), \
                   (long)(((mv) < 0 ? -(mv) : (mv)) % 1000)
 
+void hwt_periph_clock_init(void); /* PLL2, for ADC, SDMMC and the memories at 100 MHz */
+
 /* ---- MPU views of the external memories (no access until a test maps them) */
 void hwt_map_hyperram(bool cached);
 void hwt_unmap_hyperram(void); /* before the controller leaves memory-mapped mode */
@@ -87,6 +89,7 @@ void test_sd_run(void);
 void test_can_run(void);
 void test_header_run(void);
 void test_leds_run(void);
+void test_led_fun_run(void);
 void test_usb_run(void);
 void test_uart_run(void);
 void test_loop_run(void);

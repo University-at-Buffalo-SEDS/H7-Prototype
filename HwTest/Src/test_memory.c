@@ -17,15 +17,22 @@
 /* Slowest first. 100 MHz is the most the STM32H735 allows on HyperBus (DS13312
  * table 82). The firmware starts at 52 MHz (CubeMX) and goes to 86.6 MHz if the
  * memory passes a trial (memory_bus.h). Both controllers share the kernel clock: HCLK (260 MHz) or PLL2R (200 MHz). */
+#define PLL2N 80u /* hwt_periph_clock_init(): PLL2R = 200 MHz */
+
 static const struct {
     uint32_t khz;
     uint32_t source;
     uint32_t prescaler;
+    uint32_t pll2n; /* PLL2R = 5 MHz x n / 2 */
 } s_steps[] = {
-    {13000u, RCC_OSPICLKSOURCE_D1HCLK, 20u}, {26000u, RCC_OSPICLKSOURCE_D1HCLK, 10u},
-    {37142u, RCC_OSPICLKSOURCE_D1HCLK, 7u},  {52000u, RCC_OSPICLKSOURCE_D1HCLK, 5u},
-    {65000u, RCC_OSPICLKSOURCE_D1HCLK, 4u},  {86666u, RCC_OSPICLKSOURCE_D1HCLK, 3u},
-    {100000u, RCC_OSPICLKSOURCE_PLL2, 2u},
+    {13000u, RCC_OSPICLKSOURCE_D1HCLK, 20u, PLL2N}, {26000u, RCC_OSPICLKSOURCE_D1HCLK, 10u, PLL2N},
+    {37142u, RCC_OSPICLKSOURCE_D1HCLK, 7u, PLL2N},  {52000u, RCC_OSPICLKSOURCE_D1HCLK, 5u, PLL2N},
+    {65000u, RCC_OSPICLKSOURCE_D1HCLK, 4u, PLL2N},  {86666u, RCC_OSPICLKSOURCE_D1HCLK, 3u, PLL2N},
+    {100000u, RCC_OSPICLKSOURCE_PLL2, 2u, PLL2N},
+    /* Faster than the STM32H735 is rated for, to see how much room is left. */
+    {110000u, RCC_OSPICLKSOURCE_PLL2, 2u, 88u},     {120000u, RCC_OSPICLKSOURCE_PLL2, 2u, 96u},
+    {130000u, RCC_OSPICLKSOURCE_PLL2, 2u, 104u},    {140000u, RCC_OSPICLKSOURCE_PLL2, 2u, 112u},
+    {150000u, RCC_OSPICLKSOURCE_PLL2, 2u, 120u},    {166250u, RCC_OSPICLKSOURCE_PLL2, 2u, 133u},
 };
 #define STEP_COUNT (sizeof(s_steps) / sizeof(s_steps[0]))
 #define FIRMWARE_KHZ MEMORY_BUS_KHZ
@@ -35,8 +42,36 @@ static const struct {
 /* Latency and drive stay as the firmware has them. Nothing may access the memory. */
 static void bus_clock(OCTOSPI_TypeDef *o, unsigned step)
 {
+    if (((RCC->PLL2DIVR & RCC_PLL2DIVR_N2) >> RCC_PLL2DIVR_N2_Pos) + 1u != s_steps[step].pll2n) {
+        /* Nothing may run from PLL2 while it changes. */
+        memory_bus_clock(o, RCC_OSPICLKSOURCE_D1HCLK, 5u, FIRMWARE_KHZ);
+        __HAL_RCC_PLL2_DISABLE();
+        while (__HAL_RCC_GET_FLAG(RCC_FLAG_PLL2RDY) != 0u) {
+        }
+        MODIFY_REG(RCC->PLL2DIVR, RCC_PLL2DIVR_N2, (s_steps[step].pll2n - 1u) << RCC_PLL2DIVR_N2_Pos);
+        __HAL_RCC_PLL2_ENABLE();
+        while (__HAL_RCC_GET_FLAG(RCC_FLAG_PLL2RDY) == 0u) {
+        }
+    }
     memory_bus_clock(o, s_steps[step].source, s_steps[step].prescaler, s_steps[step].khz);
 }
+
+/* The read delays that work, as "0-3" or "none"; a wide range means room to spare. */
+static void delay_window(uint32_t khz, uint32_t good)
+{
+    char text[60] = "none";
+    int at = 0;
+    for (unsigned u = 0; u < 16u && at >= 0 && (size_t)at < sizeof(text); ++u) {
+        if ((good & 1u << u) == 0u) continue;
+        unsigned last = u;
+        while (last < 15u && (good & 2u << last) != 0u) ++last;
+        at += snprintf(text + at, sizeof(text) - (size_t)at, last > u ? "%s%u-%u" : "%s%u", at > 0 ? ", " : "", u, last);
+        u = last;
+    }
+    hwt_info(HWT_MHZ_FMT ": read delays that work: %s", HWT_MHZ(khz), text);
+}
+
+static bool s_more_tries; /* a failure is not the limit yet */
 
 /* One line per step. Up to the firmware's clock a failure fails the test;
  * above it, it only marks the limit. */
@@ -47,17 +82,22 @@ static bool step_result(unsigned step, bool ok, const char *detail)
         hwt_check(ok, HWT_MHZ_FMT "%s: %s", HWT_MHZ(khz),
                   step == FIRMWARE_STEP ? " (firmware, safe)" : step == FAST_STEP ? " (firmware, fast)" : "", detail);
     else
-        hwt_info("LIMIT: " HWT_MHZ_FMT " does not work: %s", HWT_MHZ(khz), detail);
+        hwt_info("%s" HWT_MHZ_FMT " does not work: %s", s_more_tries ? "" : "LIMIT: ", HWT_MHZ(khz), detail);
     if (ok) hwt_sweep_passed(khz);
     hwt_sweep_step(0u, false);
     return ok;
 }
 
 /* The trial the bootloader runs at every start. */
-static void firmware_clock(uint32_t khz)
+static void firmware_clock(uint32_t khz, bool (*try_max)(void))
 {
-    if (khz == MEMORY_BUS_FAST_KHZ) hwt_check(true, "the firmware will use " HWT_MHZ_FMT, HWT_MHZ(khz));
-    else hwt_warn("the firmware will stay at " HWT_MHZ_FMT ": the fast clock did not pass its trial", HWT_MHZ(khz));
+    if (khz != MEMORY_BUS_FAST_KHZ)
+        hwt_warn("the firmware will stay at " HWT_MHZ_FMT ": the fast clock did not pass its trial", HWT_MHZ(khz));
+    else if (try_max())
+        hwt_check(true, "the firmware will use " HWT_MHZ_FMT " if both memories pass", HWT_MHZ(MEMORY_BUS_MAX_KHZ));
+    else
+        hwt_warn("the firmware will use " HWT_MHZ_FMT ": " HWT_MHZ_FMT " did not pass its trial", HWT_MHZ(khz),
+                 HWT_MHZ(MEMORY_BUS_MAX_KHZ));
 }
 
 /* ------------------------------------------------------------------ HyperRAM */
@@ -143,6 +183,14 @@ static unsigned long mb_per_s(uint32_t bytes, uint32_t ms)
     return (unsigned long)(bytes / 1000u / (ms + 1u));
 }
 
+/* What the firmware uses comes first. A step above the rated 100 MHz that fails
+ * is tried again with the others. Latency 7 is for up to 166 MHz. */
+static const struct {
+    uint8_t unit, latency;
+} s_ram_tunes[] = {{2u, 6u}, {1u, 6u}, {0u, 6u}, {1u, 7u}, {0u, 7u}, {2u, 7u}};
+#define RAM_TUNES (sizeof(s_ram_tunes) / sizeof(s_ram_tunes[0]))
+static unsigned s_ram_tune;
+
 /* Chip reset, new clock, configuration register, quick memory test. */
 static hb_status_t ram_start(unsigned step)
 {
@@ -150,7 +198,53 @@ static hb_status_t ram_start(unsigned step)
     bus_clock(OCTOSPI2, step);
     ram_reset();
     hwt_map_hyperram(false);
-    return hb_ram_configure(NULL);
+    hb_ram_params_t params = HB_RAM_PARAMS_IS66WVH64M8;
+    if (s_ram_tunes[s_ram_tune].latency == 7u) {
+        params.cr0_value = 0x8F2Fu;
+        params.tacc = 7u;
+    }
+    if (s_ram_tune != 0u) {
+        memory_bus_ram_delay(s_ram_tunes[s_ram_tune].unit);
+        hb_ram_enter_mmap();
+        (void)*(volatile uint32_t *)RAM_BASE; /* the first read after a change can be wrong */
+        __DSB();
+    }
+    return hb_ram_configure(&params);
+}
+
+/* The STM32 can tune its output drivers to temperature and supply. ST recommends
+ * it for fast pins; the firmware leaves it off. */
+static bool io_compensation(bool on)
+{
+    __HAL_RCC_SYSCFG_CLK_ENABLE();
+    if (!on) {
+        HAL_DisableCompensationCell();
+        return true;
+    }
+    __HAL_RCC_CSI_ENABLE(); /* its clock */
+    HAL_EnableCompensationCell();
+    const uint32_t start = HAL_GetTick();
+    while ((SYSCFG->CCCSR & SYSCFG_CCCSR_READY) == 0u)
+        if (HAL_GetTick() - start > 10u) return false;
+    return true;
+}
+
+/* After a failed step, while its data is still in the RAM: reads all of it again
+ * with other read delays. Errors that go away were made by reading with a wrong
+ * delay. Errors that stay the same were already made by the write. */
+static void ram_diagnose(unsigned step)
+{
+    const bool invert = (step & 1u) != 0u;
+    for (uint32_t unit = 0u; unit <= 4u; ++unit) {
+        hwt_fault_t f = {0};
+        hwt_doing("reading the same data with read delay %lu", (unsigned long)unit);
+        SCB_CleanInvalidateDCache();
+        memory_bus_ram_delay(unit);
+        hb_ram_enter_mmap();
+        ram_verify(&f, invert, 0u, RAM_BYTES);
+        hwt_info("read delay %lu%s: " HWT_WORDS_FMT ", first at 0x%08lX, bad bits 0x%08lX", (unsigned long)unit,
+                 unit == 2u ? " (firmware)" : "", HWT_WORDS(&f), (unsigned long)f.first_addr, (unsigned long)f.bad_bits);
+    }
 }
 
 static bool ram_step(unsigned step)
@@ -187,6 +281,8 @@ static bool ram_step(unsigned step)
                    mb_per_s(bytes, t2 - t1));
     const bool ok = step_result(step, f.errors == 0u, detail);
     hwt_fault_details(&f, true);
+    if (!ok && headroom) ram_diagnose(step);
+    if (headroom) delay_window(khz, memory_bus_ram_window());
     return ok;
 }
 
@@ -240,11 +336,30 @@ void test_ram_run(void)
         hwt_map_hyperram(true);
         ok = ram_full();
         hwt_info("faster, to find the limit (a watchdog reset here is not a fault):");
-        for (unsigned step = FIRMWARE_STEP + 1u; ok && step < STEP_COUNT; ++step) ok = ram_step(step);
-        if (ram_start(FIRMWARE_STEP) == HB_OK) firmware_clock(memory_bus_ram_speed_up());
+        bool compensated = false;
+        for (unsigned step = FIRMWARE_STEP + 1u; ok && step < STEP_COUNT; ++step) {
+            const bool tunable = s_steps[step].khz > MEMORY_BUS_MAX_KHZ;
+            for (;;) {
+                s_more_tries = tunable && !(compensated && s_ram_tune + 1u == RAM_TUNES);
+                ok = ram_step(step);
+                if (ok || !s_more_tries) break;
+                if (++s_ram_tune == RAM_TUNES) {
+                    s_ram_tune = 0u;
+                    compensated = true;
+                    hwt_info("I/O compensation on: %s", io_compensation(true) ? "ready" : "NOT READY");
+                }
+                hwt_info("next: read delay %u, latency %u", s_ram_tunes[s_ram_tune].unit, s_ram_tunes[s_ram_tune].latency);
+            }
+        }
+        s_more_tries = false;
+        s_ram_tune = 0u;
+        (void)io_compensation(false);
+        if (ram_start(FIRMWARE_STEP) == HB_OK)
+            firmware_clock(memory_bus_ram_speed_up(), memory_bus_ram_try_max);
     }
     hwt_unmap_hyperram();
     bus_clock(OCTOSPI2, FIRMWARE_STEP);
+    hwt_periph_clock_init(); /* the trial at 100 MHz stopped PLL2; ADC and SD need it */
 }
 
 /* ------------------------------------------------------------------ HyperFlash */
@@ -352,6 +467,11 @@ static bool flash_step(unsigned step)
                    HWT_WORDS(&f));
     const bool ok = step_result(step, blank && st == HB_OK && f.errors == 0u, detail);
     hwt_fault_details(&f, true);
+    if (ok && step > FIRMWARE_STEP) {
+        hb_flash_enter_mmap();
+        delay_window(khz, memory_bus_flash_window(FLASH_TEST_OFFSET, FLASH_TEST_OFFSET + FLASH_SECTOR / 2u));
+        hb_flash_exit_mmap();
+    }
     return ok;
 }
 
@@ -374,6 +494,11 @@ static void flash_open_drain(GPIO_TypeDef *port, uint32_t pin, const char *name,
     if (needed || (up && held)) hwt_check(up && held, "%s: %s", name, level);
     else hwt_warn("%s: %s; the flash works without it", name, level);
     if (up && !held) hwt_info("%s", no_pull_up);
+}
+
+static bool flash_try_max(void)
+{
+    return memory_bus_flash_try_max(FLASH_TEST_OFFSET, FLASH_TEST_OFFSET + FLASH_SECTOR / 2u);
 }
 
 void test_flash_run(void)
@@ -419,7 +544,7 @@ void test_flash_run(void)
     (void)memory_flash_start();
     if (hb_flash_probe(NULL) == HB_OK) {
         hb_flash_enter_mmap();
-        firmware_clock(memory_bus_flash_speed_up(FLASH_TEST_OFFSET, FLASH_TEST_OFFSET + FLASH_SECTOR / 2u));
+        firmware_clock(memory_bus_flash_speed_up(FLASH_TEST_OFFSET, FLASH_TEST_OFFSET + FLASH_SECTOR / 2u), flash_try_max);
         hb_flash_exit_mmap();
     }
 
@@ -430,4 +555,5 @@ void test_flash_run(void)
     (void)memory_flash_start();
     hwt_check(hb_flash_probe(NULL) == HB_OK && hb_flash_erase_sector_blocking(FLASH_TEST_OFFSET) == HB_OK,
               "back at the firmware's clock, test sector erased");
+    hwt_periph_clock_init(); /* as in test_ram_run() */
 }

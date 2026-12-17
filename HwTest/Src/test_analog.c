@@ -174,6 +174,40 @@ static void check_dma_scan(void)
               (unsigned long)done);
 }
 
+/* The same path, faster and faster up to what the application allows
+ * (H7_CAPTURE_RATE_MAX_HZ), and then to the limit of a 4-channel scan: a trigger
+ * that comes before the scan is done is lost, so the ring fills too slowly. */
+static void adc_rate_sweep(void)
+{
+    static const uint32_t rates[] = {1000u, 5000u, 10000u, 20000u, 50000u, 80000u};
+    enum { LENGTH = 4096 }; /* 1024 scans */
+    bool ok = true;
+    for (unsigned s = 0; ok && s < sizeof(rates) / sizeof(rates[0]); ++s) {
+        const uint32_t expected_us = (uint32_t)(1000000ull * (LENGTH / 4u) / rates[s]);
+        hwt_doing("%lu Hz: sampling all four inputs", (unsigned long)rates[s]);
+        (void)HAL_ADC_DeInit(&hadc1);
+        MX_ADC1_Init();
+        MX_TIM6_Init();
+        const uint32_t clk = 2u * HAL_RCC_GetPCLK1Freq() / rates[s], psc = clk / 65536u + 1u;
+        __HAL_TIM_SET_PRESCALER(&htim6, psc - 1u);
+        __HAL_TIM_SET_AUTORELOAD(&htim6, clk / psc - 1u);
+        htim6.Instance->EGR = TIM_EGR_UG;
+        ok = hwt_mx_ok() && HAL_ADC_Start_DMA(&hadc1, (uint32_t *)DMA_RAM, LENGTH) == HAL_OK;
+        __HAL_DMA_CLEAR_FLAG(&hdma_adc1, __HAL_DMA_GET_TC_FLAG_INDEX(&hdma_adc1));
+        const uint32_t start = DWT->CYCCNT, limit = expected_us * 2u + 1000u, mhz = SystemCoreClock / 1000000u;
+        ok = ok && HAL_TIM_Base_Start(&htim6) == HAL_OK;
+        uint32_t us = 0;
+        while (ok && __HAL_DMA_GET_FLAG(&hdma_adc1, __HAL_DMA_GET_TC_FLAG_INDEX(&hdma_adc1)) == 0u &&
+               (us = (DWT->CYCCNT - start) / mhz) < limit) {
+        }
+        (void)HAL_TIM_Base_Stop(&htim6);
+        (void)HAL_ADC_Stop_DMA(&hadc1);
+        ok = hwt_check(ok && hwt_within((int32_t)us, (int32_t)expected_us, (int32_t)(expected_us / 100u + 20u)),
+                       "%lu Hz x 4 inputs: 1024 scans in %lu us (expected %lu)", (unsigned long)rates[s], (unsigned long)us,
+                       (unsigned long)expected_us);
+    }
+}
+
 void test_adc_run(void)
 {
     if (!hwt_clock_ok()) {
@@ -184,6 +218,7 @@ void test_adc_run(void)
     check_supplies();
     hwt_doing("sampling all inputs for 200 ms");
     check_dma_scan();
+    adc_rate_sweep();
     if (!hwt_check(adc1_setup(), "ADC1 initialises and calibrates")) return;
     for (unsigned i = 0; i < 4u; ++i) {
         const int32_t up = pulled_mv(i, GPIO_PULLUP), down = pulled_mv(i, GPIO_PULLDOWN);
@@ -237,6 +272,45 @@ static bool analog_ready(void)
 
 static bool s_dac_live;
 
+/* Both DACs from DMA, up to the 1 MS/s the application uses at most. The DAC
+ * reports an underrun when the next value comes too late. */
+static void dac_rate_sweep(void)
+{
+    static const uint32_t rates[] = {10000u, 100000u, 250000u, 500000u, 1000000u};
+    uint16_t *const table = (uint16_t *)(DMA_RAM + 0x4000u);
+    for (unsigned i = 0; i < 100u; ++i) table[i] = (uint16_t)(1024u + 20u * (i < 50u ? i : 100u - i));
+    bool ok = true;
+    for (unsigned s = 0; ok && s < sizeof(rates) / sizeof(rates[0]); ++s) {
+        const uint32_t period = 2u * HAL_RCC_GetPCLK1Freq() / rates[s];
+        hwt_doing("%lu samples/s on both DACs", (unsigned long)rates[s]);
+        (void)HAL_DAC_Stop(&hdac1, DAC_CHANNEL_1);
+        (void)HAL_DAC_Stop(&hdac1, DAC_CHANNEL_2);
+        MX_DAC1_Init();
+        MX_TIM2_Init();
+        MX_TIM4_Init();
+        __HAL_TIM_SET_AUTORELOAD(&htim2, period - 1u);
+        __HAL_TIM_SET_AUTORELOAD(&htim4, period - 1u);
+        DAC1->SR = DAC_SR_DMAUDR1 | DAC_SR_DMAUDR2;
+        ok = HAL_DAC_Start_DMA(&hdac1, DAC_CHANNEL_1, (uint32_t *)table, 100u, DAC_ALIGN_12B_R) == HAL_OK &&
+             HAL_DAC_Start_DMA(&hdac1, DAC_CHANNEL_2, (uint32_t *)table, 100u, DAC_ALIGN_12B_R) == HAL_OK &&
+             HAL_TIM_Base_Start(&htim2) == HAL_OK && HAL_TIM_Base_Start(&htim4) == HAL_OK && hwt_mx_ok();
+        uint32_t seen1 = 0, seen2 = 0; /* both must move */
+        const uint32_t first1 = DAC1->DOR1, first2 = DAC1->DOR2, t0 = HAL_GetTick();
+        while (HAL_GetTick() - t0 < 50u) {
+            seen1 |= DAC1->DOR1 ^ first1;
+            seen2 |= DAC1->DOR2 ^ first2;
+        }
+        const uint32_t late = DAC1->SR & (DAC_SR_DMAUDR1 | DAC_SR_DMAUDR2);
+        (void)HAL_TIM_Base_Stop(&htim2);
+        (void)HAL_TIM_Base_Stop(&htim4);
+        (void)HAL_DAC_Stop_DMA(&hdac1, DAC_CHANNEL_1);
+        (void)HAL_DAC_Stop_DMA(&hdac1, DAC_CHANNEL_2);
+        ok = hwt_check(ok && late == 0u && seen1 != 0u && seen2 != 0u, "%lu samples/s on both DACs: %s",
+                       (unsigned long)rates[s], late != 0u ? "a value came too late" : seen1 == 0u || seen2 == 0u
+                           ? "the output does not change" : "ok");
+    }
+}
+
 void test_dac_run(void)
 {
     if (!analog_ready()) return;
@@ -255,6 +329,7 @@ void test_dac_run(void)
         hwt_check(hwt_within(got, 1500, 150), "DAC2 amplifier (U9) holds its input at " HWT_V_FMT " (expected 1.500) for "
                   HWT_V_FMT, HWT_V(got), HWT_V(levels[i]));
     }
+    dac_rate_sweep();
     s_dac_live = true;
     hwt_info("the output buffers (U8) are only checked by the loop test or on a scope:");
     hwt_info("J8: 1 kHz sine, 0.5 to 2.5 V. J6: 1 kHz triangle around 1.5 V (inverted, about 2 V p-p)");

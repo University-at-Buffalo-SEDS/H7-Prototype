@@ -38,6 +38,11 @@ pub fn reset_reason(rsr: u32) -> String {
     if names.is_empty() { format!("0x{rsr:08x}") } else { format!("0x{rsr:08x} ({})", names.join("|")) }
 }
 
+/// 0 = the firmware is too old to report it.
+fn mhz(n: u32) -> String {
+    if n == 0 { "not reported".into() } else { format!("{n} MHz") }
+}
+
 pub fn status_lines(s: &H7Status) -> Vec<(String, String)> {
     let flags = s.flag_names();
     vec![
@@ -54,8 +59,13 @@ pub fn status_lines(s: &H7Status) -> Vec<(String, String)> {
         ("HyperRAM heap free".into(), bytes(s.ext_heap_free_bytes as u64)),
         ("RTOS pool free".into(), bytes(s.rtos_pool_free_bytes as u64)),
         ("SD free".into(), bytes(s.sd_free_kib as u64 * 1024)),
-        ("USB rx/tx frames".into(), format!("{} / {}", s.usb_rx_frames, s.usb_tx_frames)),
-        ("USB rx errors".into(), s.usb_rx_errors.to_string()),
+        ("CPU clock".into(), mhz(s.cpu_5mhz as u32 * 5)),
+        ("HyperFlash clock".into(), mhz(s.flash_mhz as u32)),
+        ("HyperRAM clock".into(), mhz(s.ram_mhz as u32)),
+        ("SD card clock".into(), if s.flag(status_flags::SD_MOUNTED) { mhz(s.sd_mhz as u32) } else { "no card mounted".into() }),
+        ("USB frames, board to computer".into(), s.usb_tx_frames.to_string()),
+        ("USB frames, computer to board".into(), s.usb_rx_frames.to_string()),
+        ("USB errors seen by the board".into(), s.usb_rx_errors.to_string()),
         ("Reset reason".into(), reset_reason(s.reset_reason)),
     ]
 }
@@ -68,7 +78,7 @@ pub fn led_bits(bits: u16) -> String {
 pub fn packet_line(p: &BoardPacket) -> String {
     match p {
         BoardPacket::Status(s) => format!(
-            "H7_STATUS slot={} app={} bl={} A={} B={} flags=[{}] cap={} up={} temp={:.1}C vdda={:.3}V heap={} pool={} usb rx/tx/err={}/{}/{} rsr={} sd_free={}KiB",
+            "H7_STATUS slot={} app={} bl={} A={} B={} flags=[{}] cap={} up={} temp={:.1}C vdda={:.3}V heap={} pool={} usb board rx/tx/err={}/{}/{} rsr={} sd_free={}KiB clocks cpu/flash/ram/sd={}/{}/{}/{}MHz",
             slot_name(s.active_slot),
             format_packed_version(s.app_version),
             s.bootloader_version,
@@ -85,7 +95,11 @@ pub fn packet_line(p: &BoardPacket) -> String {
             s.usb_tx_frames,
             s.usb_rx_errors,
             reset_reason(s.reset_reason),
-            s.sd_free_kib
+            s.sd_free_kib,
+            s.cpu_5mhz as u32 * 5,
+            s.flash_mhz,
+            s.ram_mhz,
+            s.sd_mhz
         ),
         BoardPacket::AdcSamples(v) => {
             format!("H7_ADC_SAMPLES {:.4} {:.4} {:.4} {:.4} V", v[0], v[1], v[2], v[3])

@@ -1738,7 +1738,10 @@ impl App {
             usb_rx_errors: 0,
             reset_reason: 0x00FA_0000,
             sd_free_kib: 0,
-            reserved: 0,
+            flash_mhz: 100,
+            ram_mhz: 100,
+            sd_mhz: 0,
+            cpu_5mhz: 104,
         }));
         for i in 0..3000 {
             let t = i as f64 / 100.0;

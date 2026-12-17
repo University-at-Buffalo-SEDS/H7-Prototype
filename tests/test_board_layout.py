@@ -100,8 +100,30 @@ class FirstBoot(unittest.TestCase):
         self.assertNotIn("0x9000", trial)
         for name, reset in (("ram", "OSPI2"), ("flash", "OSPI1")):
             body = bus[bus.index(f"uint32_t memory_bus_{name}_speed_up"):].split("\n}\n")[0]
-            self.assertLess(body.index("memory_bus_clock("), body.index("back_to_slow("))
+            self.assertLess(body.index("fast_clock("), body.index("back_to_slow("))
             self.assertIn(f"__HAL_RCC_{reset}_FORCE_RESET", bus)
+            # The try at 100 MHz always ends at the clock the application starts with.
+            body = bus[bus.index(f"bool memory_bus_{name}_try_max"):].split("\n}\n")[0]
+            self.assertLess(body.index("max_clock("), body.index("back_to_fast("))
+
+    def test_bootloader_hands_over_at_the_fast_clock(self):
+        """The application restarts PLL2 while it runs from the flash."""
+        body = self.body("Bootloader/board_port.c", "void launchcore_board_recovery_deinit")
+        self.assertLess(body.index("memory_bus_all_fast();"), body.index("return;"))
+
+    def test_full_speed_result_is_left_after_the_second_trial(self):
+        """LaunchCore starts the RAM first, then the flash."""
+        flash = self.body("Bootloader/board_port.c", "bool launchcore_board_hyperflash_controller_init")
+        ram = self.body("Bootloader/board_port.c", "bool launchcore_board_hyperram_controller_init")
+        self.assertLess(flash.index("memory_bus_flash_try_max("), flash.index("memory_bus_max_result_set(both)"))
+        self.assertIn("memory_bus_max_result_set(false);", ram)
+        self.assertNotIn("memory_bus_max_result_set(g_h7", ram)
+
+    def test_application_takes_the_memories_to_full_speed_after_pll2(self):
+        main = open(os.path.join(ROOT, "Core/Src/main.c")).read()
+        body = main[main.index("int main(void)"):]
+        self.assertLess(body.index("  PeriphCommonClock_Config();"), body.index("h7_memory_full_speed();"))
+        self.assertLess(body.index("h7_memory_full_speed();"), body.index("MX_GPIO_Init();"))
 
     def test_first_stage_and_bootloader_agree(self):
         """Frozen: boards carry the first stage for good. A change here makes every

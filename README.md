@@ -114,14 +114,18 @@ Examples in use: `process_half` (`App/Src/capture.c`), `capture_ring_write`
 (`App/Src/link_framing.c`). `cmake/launchcore_h7.cmake` also moves the library's
 `memcpy` and `memset`. The build prints how much ITCM is used. The macros, a Kalman
 filter example and the set-up for another board are in LaunchCore's
-`docs/fast_functions.md`. Its second macro, `LAUNCHCORE_FLASH_FAST`, needs a free
+`docs/fast_functions.md`. Generated interrupt handlers and HAL functions cannot carry
+the macro: name them in `_h7_fast_functions` in `cmake/launchcore_h7.cmake`. The second macro, `LAUNCHCORE_FLASH_FAST`, needs a free
 sector of internal flash; this board has none, they hold the two bootloader copies.
 
 ## Memory clocks
 
 The bootloader starts HyperRAM and HyperFlash at 52 MHz, tries 86.6 MHz and keeps it
-if the memory passes ([docs/hardware-tests.md](docs/hardware-tests.md)). The
-application logs the clocks in use when it starts.
+if the memory passes. It also tries 100 MHz, the most the STM32H735 is rated for. If
+both memories pass that too, the bootloader and the application run at it, and the
+application logs the clock ([docs/hardware-tests.md](docs/hardware-tests.md)).
+
+The SD card runs at 50 MHz (High Speed) if it can, else at 25 MHz.
 
 ## Flashing (multi-stage)
 

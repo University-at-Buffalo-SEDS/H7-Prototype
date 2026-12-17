@@ -32,7 +32,7 @@ option(H7_ENABLE_ENCRYPTION "SEDSnet end-to-end encryption (FORCE_ALL) with the 
 set(H7_ENCRYPTION_KEY_FILE "${CMAKE_SOURCE_DIR}/config/dev_e2e.key" CACHE FILEPATH
     "64 hex chars: development SEDSnet E2E key (key id 0x48370001), used only when the board has no provisioned key; never in flight builds")
 set(LAUNCHCORE_APP_VERSION "1.0.0" CACHE STRING "Application version (M.m.p) stored in the image header")
-set(H7_BOOTLOADER_VERSION "5" CACHE STRING "LaunchCore bootloader version (must increase for OTA bootloader updates)")
+set(H7_BOOTLOADER_VERSION "6" CACHE STRING "LaunchCore bootloader version (must increase for OTA bootloader updates)")
 # LaunchCore 3.0 signing (docs/flight-keys.md). Debug builds a no-sign bench
 # bootloader and unsigned images; Release and flight builds a signing bootloader
 # and sign the slot images and the bootloader bundle (one passphrase prompt per

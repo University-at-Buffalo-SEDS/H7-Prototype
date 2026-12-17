@@ -56,12 +56,15 @@ The board's hostname is `H7`. It announces discovery on connect.
 | 28 | u32 | rtos_pool_free_bytes |
 | 32 | f32 | mcu_temp_c |
 | 36 | f32 | vdda_v |
-| 40 | u32 | usb_rx_frames |
-| 44 | u32 | usb_tx_frames |
+| 40 | u32 | usb_rx_frames (the board received, from the host) |
+| 44 | u32 | usb_tx_frames (the board sent, to the host) |
 | 48 | u32 | usb_rx_errors (CRC/framing) |
 | 52 | u32 | reset_reason (RCC_RSR snapshot) |
 | 56 | u32 | sd_free_kib |
-| 60 | u32 | reserved (0) |
+| 60 | u8 | HyperFlash clock in MHz (0 = not reported, as in older firmware) |
+| 61 | u8 | HyperRAM clock in MHz |
+| 62 | u8 | SD card clock in MHz (0 = no card mounted) |
+| 63 | u8 | CPU clock in units of 5 MHz |
 
 ### H7_ADC_SAMPLES (4 × f32)
 Calibrated volts for BUFFER1..BUFFER4, sent at `live_rate_hz` while live

@@ -139,14 +139,18 @@ static void clock_sweep(void)
 {
     static const struct {
         uint16_t n, p;
-    } steps[] = {{40, 4}, {40, 2}, {40, 1}, {60, 1}, {80, 1}, {96, 1}, {104, 1}};
-    const unsigned count = sizeof(steps) / sizeof(steps[0]);
+    } steps[] = {{40, 4}, {40, 2}, {40, 1}, {60, 1}, {80, 1}, {96, 1}, {104, 1}, {110, 1}};
+    /* Above 520 MHz the chip needs its option bit CPUFREQ_BOOST, which also
+     * turns off the error correction of the RAMs. Nothing here sets it. */
+    const bool boost = (FLASH->OPTSR2_CUR & FLASH_OPTSR2_CPUFREQ_BOOST) != 0u;
+    const unsigned count = sizeof(steps) / sizeof(steps[0]) - (boost ? 0u : 1u);
+    if (!boost) hwt_info("550 MHz is not tried: the option bit CPUFREQ_BOOST is off, so 520 MHz is the most this chip allows");
     uint32_t sum = 0;
     bool ok = true;
     for (unsigned i = 0; ok && i < count; ++i) {
         const uint32_t khz = 5000u * steps[i].n / steps[i].p;
         hwt_doing(HWT_MHZ_FMT ": changing the core clock", HWT_MHZ(khz));
-        hwt_sweep_step(khz, false);
+        hwt_sweep_step(khz, khz > 520000u);
         ok = hwt_core_clock(steps[i].n, steps[i].p);
         if (!ok) {
             hwt_check(false, HWT_MHZ_FMT ": PLL1 does not start", HWT_MHZ(khz));
@@ -161,7 +165,7 @@ static void clock_sweep(void)
         if (ok) hwt_sweep_passed(khz);
     }
     hwt_sweep_step(0u, false);
-    if (!ok) (void)hwt_check(hwt_core_clock(104u, 1u), "back to 520 MHz");
+    if (!ok || boost) (void)hwt_check(hwt_core_clock(104u, 1u), "back to 520 MHz");
 }
 
 void test_h7_run(void)

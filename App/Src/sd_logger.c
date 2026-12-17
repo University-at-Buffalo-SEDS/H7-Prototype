@@ -167,6 +167,48 @@ static void scan_capture_ids(void)
     if (any) capture_sd_hint_next_id(max_id + 1u);
 }
 
+static bool s_bus_slow; /* 50 MHz failed with this card: stay at 25 MHz until it is taken out */
+static uint32_t s_bus_khz;
+
+static bool card_ready(void)
+{
+    const uint32_t start = HAL_GetTick();
+    while (HAL_SD_GetCardState(&hsd1) != HAL_SD_CARD_TRANSFER)
+        if (HAL_GetTick() - start > 500u) return false;
+    return true;
+}
+
+/* Called by the SD driver after every MX_SDMMC1_SD_Init(), which starts the card
+ * at 25 MHz: go to High Speed (50 MHz, the most without 1.8 V signalling) if the
+ * card has it and 32 KiB read without a CRC error. Otherwise start it again at 25 MHz. */
+uint32_t sd_logger_bus_khz(void)
+{
+    return s_bus_khz;
+}
+
+void sd_logger_bus_speed_up(void)
+{
+    static uint8_t block[4096] __attribute__((aligned(32)));
+    s_bus_khz = 25000u;
+    if (s_bus_slow || hsd1.State != HAL_SD_STATE_READY || !card_ready()) return;
+    bool ok = HAL_SD_ConfigSpeedBusOperation(&hsd1, SDMMC_SPEED_MODE_HIGH) == HAL_OK;
+    if (ok) {
+        /* Flow control, as another thread may hold up this polled read. The
+         * logger's own transfers use DMA and do not need it. */
+        MODIFY_REG(SDMMC1->CLKCR, SDMMC_CLKCR_CLKDIV, 2u | SDMMC_CLKCR_HWFC_EN);
+        for (uint32_t i = 0; ok && i < 8u; ++i)
+            ok = HAL_SD_ReadBlocks(&hsd1, block, i * 8u, 8u, 500u) == HAL_OK && card_ready();
+        CLEAR_BIT(SDMMC1->CLKCR, SDMMC_CLKCR_HWFC_EN);
+    }
+    if (ok) {
+        s_bus_khz = 50000u;
+        return;
+    }
+    s_bus_slow = true;
+    (void)HAL_SD_DeInit(&hsd1);
+    MX_SDMMC1_SD_Init();
+}
+
 static bool try_mount(void)
 {
     h7_error_nonfatal_begin();
@@ -188,7 +230,7 @@ static bool try_mount(void)
     s_mounted = true;
     refresh_free();
     scan_capture_ids();
-    h7_log("sd: mounted, %lu KiB free", (unsigned long)s_free_kib);
+    h7_log("sd: mounted at %lu MHz, %lu KiB free", (unsigned long)(s_bus_khz / 1000u), (unsigned long)s_free_kib);
     return true;
 }
 
@@ -198,6 +240,7 @@ static void drop_media(const char *why)
 {
     if (!s_mounted) return;
     h7_log("sd: unmounted (%s)", why);
+    s_bus_slow = sd_logger_card_present(); /* an error with the card in place: next time slower */
     s_file_open = false;
     (void)fx_media_abort(&s_media);
     s_mounted = false;

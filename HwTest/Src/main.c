@@ -14,16 +14,16 @@
 
 static const hwt_test_t s_tests[] = {
 #if HWTEST_H7
-    {"h7", "MCU, 50 to 520 MHz, internal RAM, CRC/HASH/AES/RNG, temperature", test_h7_run, NULL},
+    {"h7", "MCU, 50 MHz to its maximum, internal RAM, CRC/HASH/AES/RNG, temperature", test_h7_run, NULL},
 #endif
 #if HWTEST_RTC
     {"rtc", "32.768 kHz crystal against the 25 MHz oscillator", test_rtc_run, NULL},
 #endif
 #if HWTEST_RAM
-    {"ram", "HyperRAM, 13 to 100 MHz, all 64 MiB", test_ram_run, NULL},
+    {"ram", "HyperRAM, 13 to 166 MHz (rated 100), all 64 MiB", test_ram_run, NULL},
 #endif
 #if HWTEST_FLASH
-    {"flash", "HyperFlash, 13 to 100 MHz: ID, erase, program, verify", test_flash_run, NULL},
+    {"flash", "HyperFlash, 13 to 166 MHz (rated 100): ID, erase, program, verify", test_flash_run, NULL},
 #endif
 #if HWTEST_ADC
     {"adc", "reference, 3V3 rail, input buffers, ADC DMA", test_adc_run, test_adc_live},
@@ -32,16 +32,19 @@ static const hwt_test_t s_tests[] = {
     {"dac", "DAC outputs and their amplifiers", test_dac_run, test_dac_live},
 #endif
 #if HWTEST_SD
-    {"sd", "micro-SD card", test_sd_run, NULL},
+    {"sd", "micro-SD card, 5 to 50 MHz", test_sd_run, NULL},
 #endif
 #if HWTEST_CAN
-    {"can", "CAN transceiver and controller", test_can_run, NULL},
+    {"can", "CAN transceiver and controller, 500 kbit/s to 5 Mbit/s", test_can_run, NULL},
 #endif
 #if HWTEST_HEADER
     {"header", "P3 GPIO header: opens to rails and shorts", test_header_run, NULL},
 #endif
 #if HWTEST_LEDS
-    {"leds", "LED gate nets, then colours to check by eye", test_leds_run, NULL},
+    {"leds", "LED gate nets, then each colour blinks once", test_leds_run, NULL},
+#endif
+#if HWTEST_LED_FUN
+    {"led-fun", "breathing, unicorn vomit and random colours", test_led_fun_run, NULL},
 #endif
 #if HWTEST_USB
     {"usb", "USB-C enumeration by a host", test_usb_run, NULL},
@@ -273,7 +276,7 @@ void hwt_map_hyperflash(void)
 
 /* PLL2 for ADC and SDMMC: PeriphCommonClock_Config() in the generated
  * Core/Src/main.c (tests/test_hwtest.py compares the values). */
-static void periph_clock_init(void)
+void hwt_periph_clock_init(void)
 {
     RCC_PeriphCLKInitTypeDef c = {0};
     c.PeriphClockSelection = RCC_PERIPHCLK_ADC | RCC_PERIPHCLK_SDMMC;
@@ -416,7 +419,7 @@ int main(void)
     DWT->CYCCNT = 0u;
     DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
     MX_USART2_UART_Init(); /* works on HSI too, so a dead oscillator still gets reported */
-    if (s_clock_ok) periph_clock_init();
+    if (s_clock_ok) hwt_periph_clock_init();
     (void)hwt_mx_ok();
 
     const bool resumed = (reset_cause & RCC_RSR_IWDG1RSTF) != 0u && g_hwtest_report.magic == REPORT_MAGIC &&
@@ -474,7 +477,7 @@ int main(void)
 
     const char *v = verdict();
     const bool failed = v[0] == 'F';
-#if HWTEST_LEDS
+#if HWTEST_LED_FUN
     /* A failure must stay visible; otherwise keep showing the LEDs off. */
     hwt_leds_mode(failed ? HWT_LED_FAIL : HWT_LED_UNICORN);
     if (!failed) hwt_printf("LEDs: all three cycle through the colours. Check that they match.\r\n");

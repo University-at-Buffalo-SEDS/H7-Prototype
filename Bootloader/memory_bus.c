@@ -32,10 +32,7 @@ void memory_bus_read_delay(OCTOSPI_TypeDef *o, uint32_t khz)
 
 /* ------------------------------------------------------------------ clock */
 
-#define RAM_REFRESH 200u /* hospi2.Init.Refresh: 3.8 us at 52 MHz (the chip allows CS# low for 4 us) */
-#define FLASH_CSHT 2u    /* hospi1.Init.ChipSelectHighTime at 52 MHz */
-#define FAST_PRESCALER 3u
-#define BLOCK_WORDS 64u  /* one transfer: 1.5 us, well within the RAM's 4 us */
+#define BLOCK_WORDS 64u /* one transfer: 1.5 us, well within the RAM's 4 us */
 #define STEP_TIMEOUT_US 200u
 
 static bool wait_for(const volatile uint32_t *reg, uint32_t mask, bool set)
@@ -63,11 +60,9 @@ void memory_bus_clock(OCTOSPI_TypeDef *o, uint32_t source, uint32_t prescaler, u
     o->CR &= ~OCTOSPI_CR_EN;
     __HAL_RCC_OSPI_CONFIG(source);
     if (o == OCTOSPI2) {
-        o->DCR4 = RAM_REFRESH * khz / MEMORY_BUS_KHZ;
+        o->DCR4 = memory_bus_ram_refresh(khz);
     } else {
-        const uint32_t csht =
-            khz <= MEMORY_BUS_KHZ ? FLASH_CSHT : (FLASH_CSHT * khz + MEMORY_BUS_KHZ - 1u) / MEMORY_BUS_KHZ;
-        MODIFY_REG(o->DCR1, OCTOSPI_DCR1_CSHT, (csht - 1u) << OCTOSPI_DCR1_CSHT_Pos);
+        MODIFY_REG(o->DCR1, OCTOSPI_DCR1_CSHT, (memory_bus_flash_csht(khz) - 1u) << OCTOSPI_DCR1_CSHT_Pos);
     }
     MODIFY_REG(o->DCR2, OCTOSPI_DCR2_PRESCALER, (prescaler - 1u) << OCTOSPI_DCR2_PRESCALER_Pos);
     (void)wait_for(&o->SR, OCTOSPI_SR_BUSY, false);
@@ -150,20 +145,111 @@ static bool ram_trial(uint32_t seed)
     return true;
 }
 
+static bool ram_has_margin(void)
+{
+    uint32_t dummy[BLOCK_WORDS];
+    for (uint32_t t = 0; t < sizeof(k_trial_units); ++t) {
+        if (!bus_idle(OCTOSPI2)) return false;
+        set_read_delay(OCTOSPI2, k_trial_units[t]);
+        (void)transfer(OCTOSPI2, false, 0u, dummy); /* the first read after a change can be wrong */
+        if (!ram_trial((t + 1u) * 0x01000193u)) return false;
+    }
+    return true;
+}
+
+static void fast_clock(OCTOSPI_TypeDef *o)
+{
+    memory_bus_clock(o, RCC_OSPICLKSOURCE_D1HCLK, MEMORY_BUS_FAST_PRESCALER, MEMORY_BUS_FAST_KHZ);
+}
+
 uint32_t memory_bus_ram_speed_up(void)
 {
     if (!clock_is_260_mhz()) return MEMORY_BUS_KHZ;
-    memory_bus_clock(OCTOSPI2, RCC_OSPICLKSOURCE_D1HCLK, FAST_PRESCALER, MEMORY_BUS_FAST_KHZ);
-    uint32_t dummy[BLOCK_WORDS];
-    for (uint32_t t = 0; t < sizeof(k_trial_units); ++t) {
-        if (!bus_idle(OCTOSPI2)) break;
-        set_read_delay(OCTOSPI2, k_trial_units[t]);
-        (void)transfer(OCTOSPI2, false, 0u, dummy); /* the first read after a change can be wrong */
-        if (!ram_trial((t + 1u) * 0x01000193u)) break;
-        if (t + 1u == sizeof(k_trial_units)) return MEMORY_BUS_FAST_KHZ;
-    }
+    fast_clock(OCTOSPI2);
+    if (ram_has_margin()) return MEMORY_BUS_FAST_KHZ;
     back_to_slow(OCTOSPI2);
     return MEMORY_BUS_KHZ;
+}
+
+/* PLL2 as in the application's PeriphCommonClock_Config(), only output R. */
+static bool pll2_start(void)
+{
+    CLEAR_BIT(RCC->CR, RCC_CR_PLL2ON);
+    if (!wait_for(&RCC->CR, RCC_CR_PLL2RDY, false)) return false;
+    __HAL_RCC_PLL2_CONFIG(5u, 80u, 8u, 2u, 2u);
+    __HAL_RCC_PLL2_VCIRANGE(RCC_PLL2VCIRANGE_2);
+    __HAL_RCC_PLL2_VCORANGE(RCC_PLL2VCOWIDE);
+    __HAL_RCC_PLL2FRACN_DISABLE();
+    __HAL_RCC_PLL2CLKOUT_ENABLE(RCC_PLL2_DIVR);
+    SET_BIT(RCC->CR, RCC_CR_PLL2ON);
+    return wait_for(&RCC->CR, RCC_CR_PLL2RDY, true);
+}
+
+static void pll2_stop(void)
+{
+    CLEAR_BIT(RCC->CR, RCC_CR_PLL2ON);
+    (void)wait_for(&RCC->CR, RCC_CR_PLL2RDY, false);
+    __HAL_RCC_PLL2CLKOUT_DISABLE(RCC_PLL2_DIVR);
+}
+
+/* The controllers share the kernel clock: the other one, which is idle, runs at
+ * 200 MHz / 3 meanwhile. */
+static bool max_clock(OCTOSPI_TypeDef *o)
+{
+    if (!pll2_start()) return false;
+    memory_bus_clock(o, RCC_OSPICLKSOURCE_PLL2, MEMORY_BUS_MAX_PRESCALER, MEMORY_BUS_MAX_KHZ);
+    return true;
+}
+
+static void back_to_fast(OCTOSPI_TypeDef *o, bool passed)
+{
+    if (!passed) {
+        __HAL_RCC_OSPI_CONFIG(RCC_OSPICLKSOURCE_D1HCLK);
+        back_to_slow(o);
+    }
+    fast_clock(o);
+    uint32_t dummy[BLOCK_WORDS];
+    (void)transfer(o, false, 0u, dummy);
+    pll2_stop();
+}
+
+bool memory_bus_ram_try_max(void)
+{
+    const bool passed = max_clock(OCTOSPI2) && ram_has_margin();
+    back_to_fast(OCTOSPI2, passed);
+    return passed;
+}
+
+static void first_reads(void)
+{
+    uint32_t dummy[BLOCK_WORDS];
+    (void)transfer(OCTOSPI1, false, 0u, dummy);
+    (void)transfer(OCTOSPI2, false, 0u, dummy);
+}
+
+bool memory_bus_all_max(void)
+{
+    if (!pll2_start()) return false;
+    memory_bus_clock(OCTOSPI1, RCC_OSPICLKSOURCE_PLL2, MEMORY_BUS_MAX_PRESCALER, MEMORY_BUS_MAX_KHZ);
+    memory_bus_clock(OCTOSPI2, RCC_OSPICLKSOURCE_PLL2, MEMORY_BUS_MAX_PRESCALER, MEMORY_BUS_MAX_KHZ);
+    first_reads();
+    return true;
+}
+
+void memory_bus_all_fast(void)
+{
+    /* The first call moves both controllers to HCLK, and the RAM's bus is too
+     * fast until the second one: nothing may use the RAM in between. */
+    fast_clock(OCTOSPI1);
+    fast_clock(OCTOSPI2);
+    first_reads();
+    pll2_stop();
+}
+
+void memory_bus_max_result_set(bool passed)
+{
+    (void)memory_bus_max_result_take(); /* also opens the register */
+    if (passed) RTC->BKP31R = 0x4D423130u;
 }
 
 #define FLASH_TRIAL_BLOCKS 256u /* 64 KiB at each offset */
@@ -187,26 +273,91 @@ static bool flash_checksum(const uint32_t offsets[2], uint32_t *sum, bool *varie
     return true;
 }
 
+static bool flash_has_margin(const uint32_t offsets[2], uint32_t want)
+{
+    uint32_t sum = 0u, dummy[BLOCK_WORDS];
+    bool varied = false;
+    for (uint32_t t = 0; t < sizeof(k_trial_units); ++t) {
+        if (!bus_idle(OCTOSPI1)) return false;
+        set_read_delay(OCTOSPI1, k_trial_units[t]);
+        (void)transfer(OCTOSPI1, false, offsets[0], dummy);
+        if (!flash_checksum(offsets, &sum, &varied) || sum != want) return false;
+    }
+    return true;
+}
+
 uint32_t memory_bus_flash_speed_up(uint32_t offset1, uint32_t offset2)
 {
     const uint32_t offsets[2] = {offset1, offset2};
-    uint32_t slow = 0u, again = 0u, fast = 0u, dummy[BLOCK_WORDS];
+    uint32_t slow = 0u, again = 0u;
     bool varied = false;
     if (!clock_is_260_mhz()) return MEMORY_BUS_KHZ;
     /* A blank chip proves nothing: stay slow until there is something in it. */
     if (!flash_checksum(offsets, &slow, &varied) || !varied || !flash_checksum(offsets, &again, &varied) ||
         slow != again)
         return MEMORY_BUS_KHZ;
-    memory_bus_clock(OCTOSPI1, RCC_OSPICLKSOURCE_D1HCLK, FAST_PRESCALER, MEMORY_BUS_FAST_KHZ);
-    for (uint32_t t = 0; t < sizeof(k_trial_units); ++t) {
-        if (!bus_idle(OCTOSPI1)) break;
-        set_read_delay(OCTOSPI1, k_trial_units[t]);
-        (void)transfer(OCTOSPI1, false, offset1, dummy);
-        if (!flash_checksum(offsets, &fast, &varied) || fast != slow) break;
-        if (t + 1u == sizeof(k_trial_units)) return MEMORY_BUS_FAST_KHZ;
-    }
+    fast_clock(OCTOSPI1);
+    if (flash_has_margin(offsets, slow)) return MEMORY_BUS_FAST_KHZ;
     back_to_slow(OCTOSPI1);
     return MEMORY_BUS_KHZ;
+}
+
+bool memory_bus_flash_try_max(uint32_t offset1, uint32_t offset2)
+{
+    const uint32_t offsets[2] = {offset1, offset2};
+    uint32_t want = 0u;
+    bool varied = false;
+    if (!flash_checksum(offsets, &want, &varied) || !varied) return false;
+    const bool passed = max_clock(OCTOSPI1) && flash_has_margin(offsets, want);
+    back_to_fast(OCTOSPI1, passed);
+    return passed;
+}
+
+#define WINDOW_UNITS 16u
+
+static uint32_t present_unit(const DLYB_TypeDef *d)
+{
+    return (d->CFGR & DLYB_CFGR_UNIT) >> DLYB_CFGR_UNIT_Pos;
+}
+
+uint32_t memory_bus_ram_window(void)
+{
+    const uint32_t before = present_unit(DLYB_OCTOSPI2);
+    uint32_t good = 0u, dummy[BLOCK_WORDS];
+    for (uint32_t u = 0; u < WINDOW_UNITS && bus_idle(OCTOSPI2); ++u) {
+        set_read_delay(OCTOSPI2, u);
+        (void)transfer(OCTOSPI2, false, 0u, dummy);
+        if (ram_trial((u + 1u) * 0x01000193u)) good |= 1u << u;
+    }
+    (void)bus_idle(OCTOSPI2);
+    set_read_delay(OCTOSPI2, before);
+    (void)transfer(OCTOSPI2, false, 0u, dummy);
+    return good;
+}
+
+void memory_bus_ram_delay(uint32_t unit)
+{
+    uint32_t dummy[BLOCK_WORDS];
+    (void)bus_idle(OCTOSPI2);
+    set_read_delay(OCTOSPI2, unit);
+    (void)transfer(OCTOSPI2, false, 0u, dummy);
+}
+
+uint32_t memory_bus_flash_window(uint32_t offset1, uint32_t offset2)
+{
+    const uint32_t before = present_unit(DLYB_OCTOSPI1), offsets[2] = {offset1, offset2};
+    uint32_t good = 0u, want = 0u, sum = 0u, dummy[BLOCK_WORDS];
+    bool varied = false;
+    if (!flash_checksum(offsets, &want, &varied) || !varied) return 0u;
+    for (uint32_t u = 0; u < WINDOW_UNITS && bus_idle(OCTOSPI1); ++u) {
+        set_read_delay(OCTOSPI1, u);
+        (void)transfer(OCTOSPI1, false, offset1, dummy);
+        if (flash_checksum(offsets, &sum, &varied) && sum == want) good |= 1u << u;
+    }
+    (void)bus_idle(OCTOSPI1);
+    set_read_delay(OCTOSPI1, before);
+    (void)transfer(OCTOSPI1, false, offset1, dummy);
+    return good;
 }
 
 /* ------------------------------------------------------------------ HyperFlash in SPI mode */

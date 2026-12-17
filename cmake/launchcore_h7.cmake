@@ -105,6 +105,21 @@ target_sources(h7_app PRIVATE ${_h7_itcm_sources})
 set_source_files_properties(${_h7_itcm_sources} TARGET_DIRECTORY h7_app
     PROPERTIES COMPILE_OPTIONS "-O2;-fno-builtin;-fno-tree-loop-distribute-patterns")
 
+# Interrupts that must be on time run from ITCM, down to the HAL: ADC and DAC DMA,
+# SD card, system tick. Needs a LaunchCore newer than 3.1.0.
+set(_h7_fast_functions)
+file(STRINGS "${LC}/cmake/launchcore_stm32.cmake" _h7_can_name_functions REGEX "FAST_FUNCTIONS" LIMIT_COUNT 1)
+if(_h7_can_name_functions)
+    set(_h7_fast_functions FAST_FUNCTIONS
+        DMA1_Stream0_IRQHandler DMA1_Stream1_IRQHandler DMA1_Stream2_IRQHandler HAL_DMA_IRQHandler
+        ADC_DMAHalfConvCplt ADC_DMAConvCplt HAL_ADC_ConvHalfCpltCallback HAL_ADC_ConvCpltCallback
+        DAC_DMAHalfConvCpltCh1 DAC_DMAConvCpltCh1 DAC_DMAHalfConvCpltCh2 DAC_DMAConvCpltCh2
+        SDMMC1_IRQHandler HAL_SD_IRQHandler HAL_SD_TxCpltCallback HAL_SD_RxCpltCallback
+        TIM7_IRQHandler HAL_TIM_IRQHandler HAL_TIM_PeriodElapsedCallback HAL_IncTick)
+else()
+    message(STATUS "HAL interrupts stay in the slot: this LaunchCore has no FAST_FUNCTIONS")
+endif()
+
 # Per-slot application linker scripts (images execute in place, so each slot
 # has its own link). The boot-info block takes the first 128 bytes of DTCM.
 launchcore_generate_slot_linker_scripts(
@@ -123,6 +138,7 @@ launchcore_generate_slot_linker_scripts(
     # capture ring in the ADC interrupt; it comes from SEDSnet's Rust runtime.
     # No FLASH_CODE_REGION: internal flash is full (Bootloader/board_config.h).
     FAST_OBJECTS "*libsedsnet.a:compiler_builtins*"
+    ${_h7_fast_functions}
     BOOT_INFO_REGION DTCM
     HEAP_SIZE 0 STACK_SIZE 0x4000
     SECTIONS_INCLUDE "${CMAKE_SOURCE_DIR}/cmake/linker/h7_extra_sections.ld"

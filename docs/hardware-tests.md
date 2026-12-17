@@ -79,7 +79,7 @@ The LEDs show the same without a terminal:
 | green, breathing | all passed |
 | red, blinking | something failed |
 | amber, breathing | nothing failed, but a test was skipped |
-| drifting round the colour wheel for ever | `--leds` was built in and nothing failed |
+| drifting round the colour wheel for ever | `--led-fun` was built in and nothing failed |
 
 A memory chip that does not answer can stall the processor. The watchdog then
 resets the board within about 14 s, the test is reported as
@@ -97,18 +97,20 @@ Start with `--h7`. The others depend on the clocks and supplies it checks.
 | `--h7` | device ID, flash size, 520 MHz from the 25 MHz oscillator (Y1), SMPS supply, then a clock sweep from 50 to 520 MHz, every internal RAM, CRC/HASH/AES/RNG units, die temperature | |
 | `--rtc` | the 32.768 kHz crystal (Y2) starts and agrees with Y1 within 200 ppm | |
 | `--ram` | HyperRAM: clock sweep from 13 to 100 MHz. At 52 MHz also walking bits, one cell per address bit, byte writes, and all 64 MiB with a pattern and its inverse, the second after a 3 s hold. Names suspect DQ lines | |
-| `--flash` | HyperFlash: RSTO#/INT# pull-ups (R32, R59; INT# only warns: on rev A it is not routed to the STM32, because the top sheet calls it `FLASH_INT` and the other sheets `FLASH_INT#`), the DS line is not shorted, the chip switches from SPI to HyperBus mode, then ID, erase, program and verify of one sector at each clock from 13 to 100 MHz | the rest of the array |
-| `--adc` | VREF+ (U2), the 3V3D rail, the four input buffers (U3), timer + DMA sampling. Then prints the four voltages every second (`--follow`) | accuracy: apply a known voltage to P1/P2 and compare |
-| `--dac` | both DAC pins, and that the DAC2 amplifier (U9) regulates. Then a 1 kHz sine on J8 (0.5 to 2.5 V) and triangle on J6 | the output buffers (U8) and SMAs: use a scope or `--loop` |
-| `--sd` | card detect, reads 1 MiB, writes and verifies the last 4 KiB and puts the data back. Skipped without a card | |
-| `--can` | the transceiver (U10) echoes dominant and recessive bits, controller loopback, one frame on the bus | the connector: attach another node to see it acknowledged |
+| `--flash` | HyperFlash: RSTO#/INT# pull-ups (R32, R59; INT# only warns: on rev A it is not routed to the STM32, because the top sheet calls it `FLASH_INT` and the other sheets `FLASH_INT#`), the DS line is not shorted, the chip switches from SPI to HyperBus mode, then ID, erase, program and verify of one sector at each clock from 13 to 166 MHz | the rest of the array |
+| `--adc` | VREF+ (U2), the 3V3D rail, the four input buffers (U3), timer + DMA sampling, all four inputs at 1 to 80 kHz (the application allows 50). Then prints the four voltages every second (`--follow`) | accuracy: apply a known voltage to P1/P2 and compare |
+| `--dac` | both DAC pins, and that the DAC2 amplifier (U9) regulates, and DMA at 10 kS/s to 1 MS/s without a late value. Then a 1 kHz sine on J8 (0.5 to 2.5 V) and triangle on J6 | the output buffers (U8) and SMAs: use a scope or `--loop` |
+| `--sd` | card detect, then at 5, 12.5, 25 and 50 MHz: reads 1 MiB, writes and verifies the last 4 KiB. Puts the data back. Skipped without a card | |
+| `--can` | the transceiver (U10) echoes dominant and recessive bits, controller loopback, one frame on the bus, then frames with the data phase at 500 kbit/s, 1, 2.5 and 5 Mbit/s (not if another node answers: it would disturb the bus) | the connector: attach another node to see it acknowledged |
 | `--header` | the 25 GPIOs on P3 are not shorted to GND, 3V3 or each other. **Unplug everything from P3 first** | open joints |
-| `--leds` | all nine gate nets (a missing pull-down only warns), then lights each colour by itself for 0.7 s in the order it prints, then fades all three up and down with PWM in red, yellow, green, cyan, blue, magenta and white, then unicorn vomit: all three drift together through the whole colour wheel five times, 12 s each, without fading, then 30 s of chaos: a new strong random colour from the RNG on each LED every 50 ms (fast flashing) | the LEDs and their transistors: look at them |
+| `--leds` | all nine gate nets (a missing pull-down only warns), then each colour blinks once, in the order it prints | the LEDs and their transistors: look at them |
+| `--led-fun` | nothing new, it is a light show: all three LEDs breathe in seven colours, then unicorn vomit (five times round the colour wheel, 12 s each), then 30 s of chaos: a new strong random colour from the RNG on each LED every 50 ms (fast flashing) | |
 | `--usb` | a computer resets, addresses and reads the board. Needs a data cable on J12. Flip the plug and repeat for the other side | |
-| `--uart` | UART4, 256 bytes. Needs a jumper across J10 pins 1 and 2 | |
+| `--uart` | UART4, 256 bytes at each speed from 115200 baud to 16.25 Mbaud, the most the UART can do. Needs a jumper across J10 pins 1 and 2 | |
 | `--loop` | DAC output buffers through to the ADC inputs, at five levels. Needs wires: J8 to P1-3 and P2-3, J6 to P1-4 and P2-4 | |
 
-`--all` is every test except `--usb`, `--uart` and `--loop`; add those to it
+`--led-fun` only runs when you name it, also not with `--full`.
+`--all` is every other test except `--usb`, `--uart` and `--loop`; add those to it
 when the wiring is in place.
 
 `--full` is every test. Before starting it:
@@ -133,19 +135,26 @@ previous step passed. The summary shows the fastest clock that passed:
 
 | Test | Steps (MHz) | Must pass | At each step |
 |---|---|---|---|
-| `--h7` | 50, 100, 200, 300, 400, 480, 520 | all | internal flash reads the same, internal RAM march, CRC/HASH/AES |
-| `--ram` | 13, 26, 37, 52, 65, 86.6, 100 | up to 52 | chip reset, configure, write and read back 8 MiB (all 64 MiB above 52) |
-| `--flash` | 13, 26, 37, 52, 65, 86.6, 100 | up to 52 | chip reset, ID, read what the previous step wrote, erase, program, verify 256 KiB |
+| `--h7` | 50, 100, 200, 300, 400, 480, 520, 550 | up to 520 | internal flash reads the same, internal RAM march, CRC/HASH/AES |
+| `--ram` | 13, 26, 37, 52, 65, 86.6, 100, then 110 to 166 | up to 52 | chip reset, configure, write and read back 8 MiB (all 64 MiB above 52) |
+| `--flash` | 13, 26, 37, 52, 65, 86.6, 100, then 110 to 166 | up to 52 | chip reset, ID, read what the previous step wrote, erase, program, verify 256 KiB |
 
-- 520 MHz is what the firmware uses for the core. 100 MHz is the most the
-  STM32H735 allows on HyperBus (DS13312 table 82).
-- The bootloader starts both memories at 52 MHz, tries 86.6 MHz at every start
-  and keeps it if that works; the application runs at the same clock. A failure
+- 520 MHz is what the firmware uses for the core. 550 MHz is only tried if the
+  option bit CPUFREQ_BOOST is set, which turns off the error correction of the
+  RAMs. No tool here sets it.
+- 100 MHz is the most the STM32H735 is rated for on HyperBus (DS13312 table 82).
+  The memory chips are rated for more, so the steps above it show how much room
+  this board has. From 65 MHz on, each step also prints which read delays work.
+- The bootloader starts both memories at 52 MHz, tries 86.6 and 100 MHz at every
+  start. If both pass, the bootloader and the application run at 100 MHz. A failure
   up to 52 MHz fails the test. Above it the sweep only looks for the limit: it
   prints `LIMIT`, or the watchdog resets the board, and the test still passes.
 - A failure at the slowest clock points to wiring, power or a dead chip. A pass
   when slow and a failure when fast points to signal integrity or timing.
-- The I/O compensation cell stays off, as in the firmware.
+- If the RAM fails above 52 MHz, the test reads the same data again with read delays
+  0 to 4 (errors that stay the same were made by the write). Above 100 MHz it also
+  repeats the clock with shorter read delays and 7 clocks of latency, then with the
+  STM32's I/O compensation cell on. The firmware leaves the cell off.
 
 ### Read timing and flash mode
 
@@ -161,9 +170,11 @@ previous step passed. The summary shows the fastest clock that passed:
   compares 128 KiB of the HyperFlash with what 52 MHz reads. It must pass at the
   normal read delay and one unit to each side. If not, or if the flash is blank,
   the memory stays at 52 MHz. The last line of `--ram` and `--flash` runs the
-  same trial and says which clock the firmware will use; staying at 52 MHz is a
-  warning. 100 MHz is only tested: it needs PLL2, which the application sets up
-  again while it runs from the flash.
+  same trial and says which clock the bootloader will use; staying at 52 MHz is a
+  warning. The same trial follows at 100 MHz. That clock needs PLL2, which the
+  application sets up again while it runs from the flash, so the bootloader goes
+  back to 86.6 MHz for the jump and leaves the result in backup register 31. The
+  application then switches both memories from code in ITCM (`App/Src/h7_memory_speed.c`).
 - **Flash mode.** The S26HL512TFPBHM010 starts in one-wire SPI mode (model 01 =
   "x1 default boot"). After every reset of the chip a write to its volatile
   register CFR3V switches it to HyperBus.

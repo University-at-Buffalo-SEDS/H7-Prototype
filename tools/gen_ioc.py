@@ -287,7 +287,7 @@ for n in (0, 1, 12, 13):
     kv(f"SH.ADCx_INP{n}.0", f"ADC1_INP{n},IN{n}-Single-Ended")
     kv(f"SH.ADCx_INP{n}.ConfNb", "1")
 adc = {
-    "ClockPrescaler": "ADC_CLOCK_ASYNC_DIV2",
+    "ClockPrescaler": "ADC_CLOCK_ASYNC_DIV1",  # 50 MHz, which the ADC halves: 25 MHz
     "Resolution": "ADC_RESOLUTION_16B",
     "ScanConvMode": "ADC_SCAN_ENABLE",
     "ContinuousConvMode": "DISABLE",

@@ -1149,7 +1149,7 @@ def make_parser() -> argparse.ArgumentParser:
         description="Hardware test firmware: bare metal, without the bootloader, RTOS, SEDSnet or h7-ui.\n"
                     "Pick any combination of tests. Results come over SWD (any ST-Link) and USART2 (115200 8N1)\n"
                     "and on the LEDs: green breathing = pass, red blinking = fail, amber = something skipped\n"
-                    "(with --leds, a pass shows the RGB breathing instead). Details: docs/hardware-tests.md.",
+                    "(with --led-fun, a pass shows the RGB breathing instead). Details: docs/hardware-tests.md.",
         epilog="Exit code with --run: 0 pass, 1 fail or no answer, 3 incomplete (a test was skipped).\n\n"
                "  ./build.py hwtest --leds --run\n"
                "  ./build.py hwtest --ram --flash --run\n"
