@@ -1,0 +1,11 @@
+\begin{tikzpicture}
+\node[src,minimum width=4.35cm] (a) at (-5.55,0) {TIM6 update\\ADC1, four ranks};
+\node[buff,minimum width=4.35cm] (b) at (0,0) {DMA1 Stream 0\\Two circular halves};
+\node[box,minimum width=4.35cm] (c) at (5.55,0) {Half or full callback\\Snapshot and pack};
+\node[sinkbox,minimum width=4.35cm] (d) at (5.55,-2) {Latest four voltages\\Live USB reports};
+\node[buff,minimum width=4.35cm] (e) at (0,-2) {HyperRAM ring\\Selected raw ranks};
+\node[sinkbox,minimum width=4.35cm] (f) at (-5.55,-2) {Stream cursor\\USB blocks};
+\node[sinkbox,minimum width=4.35cm] (g) at (0,-3.8) {SD cursor\\FileX writes};
+\draw[lead] (a)--(b);\draw[lead] (b)--(c);\draw[lead] (c)--(d);
+\draw[lead] (c.south west)--(e.north east);\draw[lead] (e)--(f);\draw[lead] (e)--(g);
+\end{tikzpicture}

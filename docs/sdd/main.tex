@@ -1,0 +1,34 @@
+% !TeX program = xelatex
+% Overleaf: select main.tex, XeLaTeX. All figures and tables are bundled.
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=20mm,top=23mm,bottom=22mm,headheight=23pt,headsep=8mm,footskip=11mm]{geometry}
+\usepackage{fontspec}
+\setmainfont{texgyrepagella}[Extension=.otf,UprightFont=*-regular,BoldFont=*-bold,ItalicFont=*-italic,BoldItalicFont=*-bolditalic]
+\setsansfont{texgyreheros}[Extension=.otf,UprightFont=*-regular,BoldFont=*-bold,ItalicFont=*-italic,BoldItalicFont=*-bolditalic,Scale=0.94]
+\setmonofont{lmmonolt10-regular.otf}[Scale=0.96,BoldFont=lmmonolt10-bold.otf]
+\usepackage{amsmath,amssymb,booktabs,tabularx,array,parskip}
+\usepackage[table]{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,calc}
+\usepackage{caption,fancyhdr,ubseds-brand}
+\input{metadata}
+\definecolor{Deep}{HTML}{224F89}
+\definecolor{Sea}{HTML}{006B67}
+\definecolor{Mist}{HTML}{EFF5FB}
+\definecolor{Foam}{HTML}{E6F5F1}
+\definecolor{Muted}{HTML}{465D72}
+\definecolor{Rule}{HTML}{BBCBDA}
+\definecolor{Gold}{HTML}{91510C}
+\definecolor{Sand}{HTML}{FFF2DC}
+\usepackage[colorlinks=true,linkcolor=Deep,urlcolor=Deep,bookmarksnumbered=true,pdftitle={\ProjectName\ Firmware | Software Design Document},pdfauthor={\DocumentAuthor}]{hyperref}
+\usepackage{bookmark}
+\input{layout}
+\begin{document}
+\color{SEDSInk}
+\SEDSCover{\ProjectName\ Firmware}{\DocumentDate}{\DocumentStatus}{\DocumentID\quad / \quad Version \DocumentVersion}{\DocumentAuthor\quad / \quad STM32H735IGK6}
+\input{sections/guide}
+\clearpage\pagenumbering{arabic}
+\input{sections/design}
+\input{sections/net}
+\input{sections/checks}
+\end{document}

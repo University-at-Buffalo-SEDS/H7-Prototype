@@ -1,0 +1,27 @@
+\phantomsection\label{guide}\pdfbookmark[0]{Rates and contents}{reading}
+\eyebrow{Prototype / Firmware reference}
+{\sffamily\bfseries\LARGE H7 Prototype at a glance\par}
+This STM32H735 instrument captures four buffered analog inputs, generates two DAC outputs and logs to microSD. LaunchCore boots from internal flash and maps the external memories before the first application instruction.
+\topic{Timing at a glance}
+\begin{tbl}{L{41mm}L{38mm}Y}
+\thd{Signal or service}&\thd{Nominal timing}&\thd{How to interpret it}\\\midrule
+ADC1 default & 1000 scans/s & Four 16-bit results per TIM6 trigger. The mask selects which channels to retain.\\
+DMA callbacks & About 200/s & Five frames per half at the default rate. Each callback refreshes the live snapshot.\\
+Live readings & 20 Hz default & Four voltages per message. The capture ring can keep every selected raw code.\\
+Capture worker & 5 ms sleep & Handles commands, live snapshots and block transmission. Running status every 500 ms.\\
+Board status & 1 s default & DAC and LED state have a 500 ms gate.\\
+SD logging & 256 KiB chunks & Default 32 MiB ring. The logger normally flushes on a five-second gate.\\
+\end{tbl}
+\note{Reading the rates}{At 1000 scans/s, all four channels occupy 8000 raw bytes/s. A 20 Hz plot displays one snapshot per 50 ms. The default flags enable live readings but leave automatic capture on boot off.}
+\topic{Contents}
+\begin{tbl}{L{38mm}Yr}
+\thd{Section}&\thd{Question}&\thd{Page}\\\midrule
+\nav{boot}{Boot and updates}{Which instructions run from internal memory?}
+\nav{memory}{Memory map}{Where are the slot vectors, heap and DMA buffers?}
+\nav{capture}{ADC and storage}{Which data survives a slow USB host?}
+\nav{workers}{ThreadX tasks}{Who services the router, DACs and SD card?}
+\nav{net}{SEDSnet over USB}{How does the host distinguish packets and blocks?}
+\nav{checks}{Verification}{What can the host tests establish?}
+\end{tbl}
+ThreadX runs at 1000 ticks/s. Lower priority numbers run first. Stack sizes are allocations. A sleep starts after the preceding work, so a loop can take longer than its sleep.
+\evidence{\id{H7-Prototype} at \id{794a3958f7a5} on \id{main}. Values are derived from this firmware revision. Hardware timing remains unmeasured.}

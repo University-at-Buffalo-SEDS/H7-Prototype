@@ -1,0 +1,10 @@
+\begin{tikzpicture}[every node/.append style={font=\sffamily\small},block/.style={minimum width=4.5cm,minimum height=1.35cm}]
+\node[src,block] (a) at (-5.55,0) {Internal flash\\LaunchCore reset};
+\node[box,block] (b) at (0,0) {Clock tree and\\HyperBus probes};
+\node[buff,block] (c) at (5.55,0) {Select and verify\\mapped image};
+\node[box,block] (d) at (5.55,-2.05) {Publish boot info\\Set vector address};
+\node[sinkbox,block] (e) at (0,-2.05) {Enter slot A or B\\XIP from flash};
+\node[sinkbox,block] (f) at (-5.55,-2.05) {Trial confirmation\\or fallback};
+\draw[lead] (a)--(b);\draw[lead] (b)--(c);\draw[lead] (c)--(d);
+\draw[lead] (d)--(e);\draw[lead] (e)--(f);
+\end{tikzpicture}

@@ -1,0 +1,7 @@
+\begin{tikzpicture}
+\node[src,minimum width=3.1cm] (a) at (-6.1,0) {Host UI\\CDC};
+\node[buff,minimum width=3.1cm] (b) at (-2.1,0) {USB RX and TX\\Frame queues};
+\node[box,minimum width=3.1cm] (c) at (2.1,0) {SEDSnet\\Router};
+\node[sinkbox,minimum width=3.1cm] (d) at (6.1,0) {H7 endpoint\\and publishers};
+\draw[both] (a)--(b);\draw[both] (b)--(c);\draw[both] (c)--(d);
+\end{tikzpicture}

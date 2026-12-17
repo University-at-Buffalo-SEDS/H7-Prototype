@@ -1,0 +1,44 @@
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\setlength{\emergencystretch}{2em}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\sffamily\small\bfseries\color{Deep}UB SEDS\quad \normalfont\sffamily\small\color{Muted}H7 Prototype}
+\fancyhead[R]{\sffamily\small\color{Muted}\DocumentID}
+\fancyfoot[L]{\sffamily\small\color{Muted}V\DocumentVersion\quad / \quad \DocumentDate}
+\fancyfoot[R]{\sffamily\small\hyperref[guide]{Contents}\quad \textcolor{Rule}{/}\quad \textbf{\thepage}}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{Rule}\leaders\hrule height .5pt\hfill}}
+\raggedbottom
+\newcommand{\id}[1]{{\ttfamily\detokenize{#1}}}
+\newcommand{\go}[2]{\hyperref[#1]{\textbf{#2}}}
+\newcommand{\eyebrow}[1]{{\sffamily\bfseries\footnotesize\color{Sea}\MakeUppercase{#1}\par}\vspace{1pt}}
+\newcommand{\sheet}[3]{\clearpage\phantomsection\refstepcounter{section}\label{#1}%
+\pdfbookmark[1]{\thesection. #3}{page#1}%
+\eyebrow{#2\hfill \thesection}\vspace{1mm}{\sffamily\bfseries\color{SEDSInk}\fontsize{21}{24}\selectfont #3\par}\vspace{2pt}}
+\newcommand{\topic}[1]{\par\addvspace{8pt}{\sffamily\bfseries\large\color{Deep}#1\par}\nopagebreak}
+\newcommand{\evidence}[1]{\par\vfill\begingroup\raggedright\color{Muted}\sffamily\footnotesize
+\textcolor{Rule}{\rule{\linewidth}{.55pt}}\par\vspace{-2pt}
+\textbf{Source trail}\quad #1\par\endgroup}
+\newcommand{\note}[2]{\par\addvspace{5pt}\begingroup\setlength{\fboxsep}{8pt}%
+\noindent\colorbox{Foam}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{\sffamily\small\color{SEDSInk}\textbf{\color{Sea}#1}\quad #2}}\par\endgroup}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newenvironment{tbl}[1]{\par\begingroup\sffamily\small\setlength{\tabcolsep}{4.2pt}\renewcommand{\arraystretch}{1.27}\arrayrulecolor{Rule}\tabularx{\linewidth}{@{}#1@{}}\toprule}{\bottomrule\endtabularx\par\endgroup}
+\newcommand{\thd}[1]{\textbf{\color{Deep}#1}}
+\newcommand{\taskhead}{\thd{Worker}&\thd{P}&\thd{Stack (KiB)}&\thd{Wake-up and responsibility}\\\midrule}
+\newcommand{\ink}[1]{\textcolor{Deep}{\textbf{#1}}}
+\captionsetup{hypcap=false,font={small,sf},labelfont={bf,color=Deep},labelsep=quad,skip=5pt,justification=raggedright,singlelinecheck=false}
+\tikzset{
+  every node/.style={font=\sffamily\small,align=center,text=SEDSInk},
+  box/.style={draw=SEDSBlue!82,fill=Mist,rounded corners=2pt,line width=.68pt,inner sep=4pt,minimum height=11mm},
+  src/.style={box,draw=Sea!80,fill=Foam},
+  sinkbox/.style={box,fill=white,draw=Muted!78},
+  buff/.style={box,fill=Sand,draw=Gold!70},
+  lead/.style={-Latex,draw=Muted,line width=.87pt,rounded corners=2pt},
+  both/.style={lead,Latex-Latex},
+  bus/.style={draw=Deep,line width=1.25pt},
+  tag/.style={font=\sffamily\footnotesize,fill=white,inner sep=1.6pt,text=Muted},
+  smallbox/.style={box,font=\sffamily\footnotesize,inner sep=3pt},
+  testnode/.style={diamond,aspect=2.6,fill=Sand,draw=Gold,inner sep=1pt,line width=.7pt}
+}
+\newcommand{\fig}[2]{\par\addvspace{5pt}\begingroup\centering\input{figures/#1}\par\captionof{figure}{#2}\endgroup\par}
+\newcommand{\nav}[3]{\go{#1}{#2}&\hyperref[#1]{#3}&\hyperref[#1]{\pageref*{#1}}\\}

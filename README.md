@@ -1,5 +1,7 @@
 # H7 Prototype firmware
 
+**Firmware design** · [SDD (PDF)](docs/H7-Prototype-SDD.pdf) · [Editable source](docs/sdd/README.md) · [Overleaf ZIP](docs/H7-Prototype-SDD-Overleaf.zip)
+
 Firmware, bootloader, tooling and host UI for the **H7 Prototype** board
 (schematic: `H7 Prototype FK.pdf`).
 

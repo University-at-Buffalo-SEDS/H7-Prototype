@@ -1,0 +1,11 @@
+\begin{tikzpicture}
+\node[box,minimum width=4.5cm] (cpu) at (0,0) {\textbf{Cortex-M7}\\Instruction and data caches};
+\node[src,minimum width=4.4cm] (flash) at (-5.7,0) {OCTOSPI1 HyperFlash\\64 MiB, XIP slots};
+\node[buff,minimum width=4.4cm] (ram) at (5.7,0) {OCTOSPI2 HyperRAM\\64 MiB, write-back};
+\node[sinkbox,minimum width=4.4cm] (it) at (-5.7,-2) {ITCM and DTCM\\Writer and boot info};
+\node[sinkbox,minimum width=4.5cm] (adc) at (0,-2) {SRAM1/2\\Non-cacheable DMA};
+\node[sinkbox,minimum width=4.4cm] (sd) at (5.7,-2) {SDMMC1 IDMA\\Read cleaned chunks};
+\draw[lead] (flash)--(cpu);\draw[both] (cpu)--(ram);
+\draw[lead] (adc)--(cpu);\draw[lead] (ram)--(sd);
+\draw[both] (cpu.south west)--(it.north east);
+\end{tikzpicture}

@@ -1,0 +1,16 @@
+\sheet{checks}{H7 Prototype / Verification}{Diagnosing a capture}
+Start with the active slot and firmware revision, USB connection state, memory probe flags and the capture ID. Read two status packets from the same run and compare changes. An old file on the card can belong to an earlier boot.
+\begin{tbl}{L{42mm}Y}
+\thd{Observation}&\thd{How to narrow the cause}\\\midrule
+No application status & Separate the internal bootloader’s recovery link from the application’s USB device. Check the selected vector address and the boot-info flags. A working USART2 recovery link can precede any working USB session.\\
+Live values only & Check capture state, start flags and HyperRAM availability. Verify the configured ring fits the linker span. A live voltage is available independently of SD capture.\\
+USB block gap & Compare first index and decimation with captured and dropped counts. If drops stay flat while SD advances, the stream cursor may have skipped older data.\\
+Ring near capacity & Compare the input bytes/s with the change in written KiB. Inspect card detect, mount state, SD errors and flush progress. A stopped producer can still have buffered bytes awaiting a write.\\
+Repeated trial boot & Read reset flags, heartbeat age, slot and confirmation state. Confirm that the active image matched the requested base and that the bootloader could record confirmation.\\
+\end{tbl}
+\topic{Bring-up and evidence}
+The separate \id{HwTest} image exercises hardware without the application’s ThreadX services. Its memory and storage checks have their own test regions and write behavior. It is a separate deployment from the normal LaunchCore boot sequence. See \id{docs/hardware-tests.md} for the scope of each check.
+
+The host review passed 20 capture, DAC and LED checks, five board-layout and clock checks, and seven boot-confirmation checks. The clock comparison uses the fetched LaunchCore header. The project README lists the commands. No hardware test image was installed.
+\note{Measure on the target}{For a 10 s run at the default rate, expect about 10,000 scans and 80,000 raw bytes with all ranks enabled. Compare the realized timer rate, file payload excluding headers, ring drops and streamed indices. Keep the final flush separate from acquisition time.}
+\evidence{\id{App/Src/capture.c}, \id{sd_logger.c}, \id{h7_app.c}, \id{boot_confirm.c}, \id{tests/test_app_capture.py}, \id{tests/test_board_layout.py}, \id{tests/test_boot_confirm.py} and \id{docs/hardware-tests.md}.}

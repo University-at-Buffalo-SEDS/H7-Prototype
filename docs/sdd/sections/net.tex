@@ -1,0 +1,16 @@
+\sheet{net}{H7 Prototype / Host link}{SEDSnet over USB CDC}
+The application router identifies as \id{H7} and creates one packed side named \id{usb}. The \id{H7_PROTOTYPE} endpoint dispatches host commands. The UI is the other end of this connection. An installed CAN peripheral alone supplies no second router side.
+\fig{usb}{Host commands and discovery travel in both directions. The application serializes router calls with a recursive priority-inheriting mutex.}
+\topic{Packet boundaries}
+USB RX reads up to 512 bytes per chunk. Packet boundaries come from the envelope. Data starts with \id{A5 5A} and a little-endian 16-bit length of 1 to 2048 bytes. The enclosed frame carries its own CRC32. Discovery data can span several independently validated frames. Text logs start with \id{A7 7A}. RX holds eight frame slots and TX uses a byte ring.
+\begin{tbl}{L{53mm}Y}
+\thd{Application interface}&\thd{Contents and use}\\\midrule
+\id{H7_ADC_SAMPLES} & Four floating-point voltages. The ADC model uses a 3.0 V reference, then channel gain and offset.\\
+\id{H7_ADC_BLOCK} & 16-byte header with version, channel mask, frame count, first index, rate and capture ID. Raw 16-bit codes follow in ascending enabled channel order.\\
+\id{H7_CAPTURE_STATUS} & 48 bytes. Compare captured, dropped and streamed frames with ring use, SD written KiB, errors and file index.\\
+\id{H7_STATUS} & 64 bytes including active slot, trial state, memory flags, USB, SD and system state.\\
+\id{H7_CONFIG_SET} & Validate and store the request. Read back the effective settings from \id{H7_CONFIG}.\\
+Control and OTA & LED, DAC, capture and system commands have separate handlers. The point-to-point update service uses port 4510.\\
+\end{tbl}
+\note{Block arithmetic}{A 496-byte block has room for 240 raw codes. With four retained channels that is 60 frames, or 60 ms at 1 kHz with no decimation. Use capture ID, first index and the stream decimation setting when comparing adjacent blocks.}
+\evidence{\id{App/Src/h7_telemetry.c}, \id{usb_link.c}, \id{adc_codec.c}, \id{capture.c}, \id{link_framing.c}, \id{config/sedsnet.json} and \id{docs/protocol.md}.}

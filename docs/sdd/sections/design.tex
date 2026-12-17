@@ -1,0 +1,67 @@
+\sheet{boot}{H7 Prototype / LaunchCore}{From reset to external execution}
+The reset vector belongs to LaunchCore in internal flash. Its H7 port sets up the 25 MHz external timebase, 520 MHz CPU clock and OCTOSPI interfaces. External code becomes executable only after this setup.
+\fig{start}{The bootloader establishes the memory mappings and records the probe results. The application inherits both and starts from the selected slot.}
+\topic{Boot handoff}
+The port checks HyperFlash identity and bus timing and configures HyperRAM for fixed six-clock latency. The boot-info block in DTCM carries the external-memory flags and probed settings. The application reads it once after static initialization. LaunchCore supplies the XIP version of \id{SystemInit} so the running image preserves the clocks and controller that supply its instructions.
+
+Release builds validate a slot using CRC32, SHA-256 and an Ed25519 signature. Debug is the unsigned bench configuration. A failed confirmed image can fall back to the other slot. The USART2 recovery path at 115200 baud lets the bootloader install an application before USB firmware is available.
+\topic{Updating the flash that holds the running code}
+The build links a separate image for each address. The host asks for the inactive target and chooses the matching image. The first chunk must name the target base. The S26HL512T cannot serve ordinary instruction fetches during a write operation. LaunchCore runs the command path from ITCM with interrupts masked. Each 256 KiB sector is erased on demand in suspend/resume slices. Page programming uses 512-byte pages.
+
+The linker isolation check examines the ITCM call path for references back to external flash. When execution resumes between erase slices, latency-sensitive work can run again. A bootloader bundle instead uses internal staging and is applied on reset.
+\note{Trial boundary}{An unconfirmed application has no available OTA target because the previous confirmed slot is reserved for fallback. A host request can confirm the trial. Automatic confirmation depends on the checks in the task section.}
+\evidence{\id{Bootloader/board_port.c}, \id{cmake/launchcore_h7.cmake}, \id{App/Src/h7_boot_info.c}, \id{h7_storage_driver.c}, \id{ota_stream.c} and \id{docs/protocol.md}.}
+\sheet{memory}{H7 Prototype / Address spaces}{Flash and RAM ownership}
+\fig{mem}{The code and the capture buffer live on separate OCTOSPI controllers. ADC DMA writes on-chip SRAM. SD DMA can read a completed chunk directly from external RAM.}
+\begin{tbl}{L{34mm}L{29mm}Y}
+\thd{Base address}&\thd{Allocation}&\thd{Role}\\\midrule
+\id{0x08000000} & 128 KiB & Internal bootloader. Two 128 KiB metadata sectors follow at \id{0x08020000} and \id{0x08040000}.\\
+\id{0x08060000} & 256 KiB & Persistent store. Internal staging at \id{0x080A0000} and provisioning at \id{0x080C0000} each occupy 128 KiB.\\
+\id{0x90000000} & 256 KiB & Guard sector at the start of the S26HL512T.\\
+\id{0x90040000} & 16 MiB & Slot A, with vectors at \id{0x90040400}.\\
+\id{0x91040000} & 16 MiB & Slot B, with vectors at \id{0x91040400}. The area from \id{0x92040000} lies beyond both slots.\\
+\id{0x70000000} & 64 MiB & IS66WVH64M8 HyperRAM. External static data, then a 16 MiB heap and the remaining aligned space for capture.\\
+\id{0x00000000} & 64 KiB & ITCM contains the isolated flash writer.\\
+\id{0x20000000} & 128 KiB & DTCM reserves the first 128 bytes for boot info. Also holds stack and CPU packing scratch space.\\
+\id{0x24000000} & 320 KiB & AXI SRAM for ordinary application data.\\
+\id{0x30000000} & 32 KiB & SRAM1/2 DMA region. The linker checks the upper boundary at \id{0x30008000}.\\
+\end{tbl}
+\topic{Capacity versus the configured capture}
+The generated slot scripts place the newlib heap and SEDSnet allocation space after external static data. The dedicated ring starts on a 4096-byte boundary. Its maximum is roughly 48 MiB. At capture start the firmware clamps the requested bytes to the linker span. The default request is 32 MiB.
+\note{Cache ownership}{The CPU sees fresh ADC counts in the non-cacheable DMA buffer. CPU writes to HyperRAM are cacheable. The logger cleans complete aligned ranges before handing them to SDMMC, so a DMA reader sees the updated bytes.}
+\evidence{\id{Bootloader/board_config.h}, \id{cmake/launchcore_h7.cmake}, \id{cmake/linker/h7_extra_sections.ld}, \id{App/Src/ext_heap.c}, \id{capture.c} and \id{sd_logger.c}.}
+\sheet{capture}{H7 Prototype / Data path}{One ADC scan, three consumers}
+TIM6 triggers ADC1 channels 0, 1, 12 and 13 in rank order. One scan always contains four 16-bit results. The timer planner computes prescaler and period from the timer clock. The requested range is 1 to 50,000 scans/s. Use the realized rate in the SD header for time reconstruction.
+\fig{capture_path}{Live reports use the latest voltage snapshot even outside an active capture. During capture the SD and stream cursors can advance independently.}
+\topic{How much data enters the ring?}
+\begin{tbl}{L{39mm}L{28mm}L{32mm}Y}
+\thd{Scan rate}&\thd{Kept ranks}&\thd{Raw bytes/s}&\thd{Nominal 32 MiB fill time}\\\midrule
+1000 Hz & 4 & 8000 & 4194 s, about 70 minutes\\
+1000 Hz & 1 & 2000 & 16,777 s, about 4.66 hours\\
+50,000 Hz & 4 & 400,000 & 83.9 s\\
+\end{tbl}
+Multiply scans/s by two bytes per retained rank. The table assumes no draining and ignores alignment and reserved headroom. DMA half size targets about 200 callbacks/s, with at most 512 scans per half. At 50 kHz the target is 250 scans per half. The allocated two-half DMA buffer is 8 KiB.
+
+\topic{Which consumer can slow capture?}
+The stream cursor can skip old blocks when the host falls behind. With SD enabled, the writer cursor protects unread data. If free space runs out, inspect capture drops and gaps even if recent voltages are still arriving. FileX writes complete chunks and handles the final tail on stop. Removing the card and losing the host are different failure paths.
+\note{Missing external RAM}{If the boot handoff does not report usable HyperRAM, ring capture is disabled. The local ADC snapshot path can still run. Host visibility also depends on successful router initialization.}
+\evidence{\id{Core/Src/adc.c}, \id{App/Src/capture.c}, \id{capture_ring.c}, \id{adc_codec.c}, \id{h7_config.c}, \id{sd_logger.c} and \id{App/Inc/h7_config.h}.}
+\sheet{workers}{H7 Prototype / Runtime}{ThreadX workers and outputs}
+The DMA interrupt owns the producer side of the ring. Capture handles commands and streaming in thread context. FileX is the sole SD writer. The table shows configured application stacks and priority numbers.
+\begin{tbl}{L{33mm}ccY}
+\taskhead
+Telemetry & 6 & 12 & Drain up to eight received frames per poll. Service discovery, time, router queues and OTA. Wait one tick when idle.\\
+USB receive & 7 & 3 & Read CDC chunks, decode envelopes and queue complete frames.\\
+USB transmit & 7 & 4 & Drain the 32 KiB byte ring to the active CDC connection.\\
+Capture & 8 & 6 & Process an eight-entry command queue, check live and block output, stop conditions and the ADC watchdog. Sleep 5 ms.\\
+Service & 9 & 4 & Service DACs and LEDs, report status, manage trial confirmation and monitor telemetry progress. Sleep 5 ms.\\
+USBX device & 10 & 1 & Initialize the USB device stack and CDC interface.\\
+FileX logger & 10 to 12 & 8 & The FileX entry changes its priority for logging. Poll an idle card every 20 ms, retry mounting after 1 s and handle up to four chunks per pass.\\
+\end{tbl}
+\topic{The output clock is independent}
+DAC1 channel 1 uses TIM2 and channel 2 uses TIM4. Waveform DMA feeds the 12-bit holding registers, one table entry per timer update. A full cycle takes one traversal of the table. Changing TIM6 acquisition timing leaves those output timers independent. The service thread applies requests and publishes DAC and LED state at 500 ms intervals.
+\topic{What confirms a trial image?}
+A host request is sufficient. The automatic link path needs 5 s of uptime, a connected host, a received packet and a telemetry heartbeat no older than 1 s. The independent fallback is 10 s of uptime. Failed confirmation retries after 1 s. Three unconfirmed boots can cause rollback.
+
+With the watchdog enabled, Service refreshes it only while the most recent progress from Telemetry is less than 3 s old. The separate ADC stall check restarts acquisition when DMA progress stops beyond 2 s plus four expected half-buffer periods.
+\evidence{\id{App/Src/h7_app.c}, \id{h7_telemetry.c}, \id{usb_link.c}, \id{capture.c}, \id{sd_logger.c}, \id{boot_confirm.c}, \id{dac_out.c}, \id{FileX/App/app_filex.c} and \id{USBX/App/app_usbx_device.h}.}
