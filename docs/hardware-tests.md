@@ -18,9 +18,18 @@ Without `--run` it only builds `build/HwTest/H7-HwTest.bin`.
 
 ## Before you start
 
-- Power the board through J13 (XT30). USB does not supply it, and the LEDs
-  run from the 5 V rail.
-- Connect the ST-Link to P6 (SWD) and its virtual COM port to P5/P6 (USART2).
+- Power the board through J13 (XT30) with 6 to 8.4 V, e.g. a bench supply at
+  6 V. **Never above 10 V**: the surge clamp D13 (SMAJ10CA) starts to conduct
+  just above 11 V, so a 12 V supply or a 3S battery can burn it. USB does not
+  supply the board, and the LEDs run from the 5 V rail.
+- Connect the ST-Link: SWDIO to P6 pin 2, SWCLK to P6 pin 3, GND to P5 pin 3, 4
+  or 6. NRST (P6 pin 6) is optional. Whether to wire 3V3 (P5 pin 2) depends on the
+  probe. ST's own ST-LINK/V2 (the box with the 20-pin connector) needs it: there
+  it is an input that senses the board's voltage. On the small USB-stick clones
+  the 3.3V pin is an output: leave it off, the board has its own supply.
+  An ST-Link V2 is enough: the report comes over SWD too, through
+  OpenOCD. No other program may use the ST-Link meanwhile.
+- Without OpenOCD, wire a serial port to USART2 on P5/P6 and add `--link uart`.
 - `--run` programs internal flash sector 0, so it **replaces the bootloader**.
   Metadata, settings, the provisioning record and both HyperFlash slots stay.
   When you are done: `./build.py flash` (or `--stage bootloader` if the
@@ -28,8 +37,8 @@ Without `--run` it only builds `build/HwTest/H7-HwTest.bin`.
 
 ## Reading the result
 
-The report is plain text at 115200 8N1; any terminal works. `--run` resets the
-board and opens a live view in the terminal:
+The report is plain text, sent over SWD and at 115200 8N1 on USART2 at the same
+time. `--run` resets the board and opens a live view in the terminal:
 
 - top: progress, what runs now, and at the end the overall result
 - left: the tests that are done (result, time, fastest clock that passed), the

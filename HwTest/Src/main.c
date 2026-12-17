@@ -4,6 +4,7 @@
 #include "hwtest.h"
 
 #include "launchcore/drivers/stm32h7_clock.h"
+#include "swd_link.h"
 #include "usart.h"
 #include "gpio.h"
 
@@ -78,9 +79,13 @@ volatile uint32_t g_hwt_alive_ms; /* leds.c feeds the watchdog while this is rec
 
 /* ------------------------------------------------------------------ reporting */
 
+/* To USART2 and to SWD, whichever is connected. */
 static void write_text(const char *s, size_t n)
 {
-    g_hwt_alive_ms = HAL_GetTick();
+    const uint32_t start = HAL_GetTick();
+    g_hwt_alive_ms = start;
+    for (size_t sent = 0; sent < n && HAL_GetTick() - start < 500u;)
+        sent += swd_link_write((const uint8_t *)s + sent, n - sent, HAL_GetTick());
     (void)HAL_UART_Transmit(&huart2, (const uint8_t *)s, (uint16_t)n, 1000u);
 }
 
@@ -319,6 +324,7 @@ __attribute__((used)) void hwt_fault_report(const uint32_t *frame)
                            "\r\n  FAIL  CPU fault in test '%s': PC 0x%08lX, CFSR 0x%08lX, BFAR 0x%08lX; resetting\r\n",
                            i < TEST_COUNT ? s_tests[i].name : "?", (unsigned long)frame[6], (unsigned long)SCB->CFSR,
                            (unsigned long)SCB->BFAR);
+    (void)swd_link_write((const uint8_t *)line, (size_t)n, HAL_GetTick());
     for (int k = 0; k < n; ++k) {
         while ((USART2->ISR & USART_ISR_TXE_TXFNF) == 0u) {
         }
@@ -410,6 +416,7 @@ int main(void)
                          g_hwtest_report.count == TEST_COUNT && g_hwtest_report.done == 0u &&
                          g_hwtest_report.current < TEST_COUNT;
     unsigned first = 0u;
+    swd_link_init(resumed);
     if (resumed) {
         first = g_hwtest_report.current + 1u;
         const uint32_t khz = g_hwtest_report.sweep_khz, headroom = g_hwtest_report.headroom_result;
@@ -479,7 +486,12 @@ int main(void)
             last += 10000u;
             print_result();
         }
-        uint8_t key;
-        if (HAL_UART_Receive(&huart2, &key, 1u, 5u) == HAL_OK && (key == 'r' || key == 'R')) NVIC_SystemReset();
+        uint8_t key = 0u;
+        if (!swd_link_read(&key)) (void)HAL_UART_Receive(&huart2, &key, 1u, 5u);
+        if (key == 'r' || key == 'R') {
+            swd_link_close();
+            HAL_Delay(50u); /* the host finishes the access it may be in */
+            NVIC_SystemReset();
+        }
     }
 }

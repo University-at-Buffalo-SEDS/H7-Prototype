@@ -1,5 +1,6 @@
 /* h7: the MCU itself. rtc: the 32.768 kHz crystal. */
 #include "hwtest.h"
+#include "swd_link.h"
 
 #include "crc.h"
 #include "cryp.h"
@@ -44,7 +45,7 @@ static bool test_internal_ram(bool report)
         uint32_t base, bytes;
     } blocks[] = {
         {"ITCM", 0x00000000u, 64u * 1024u},
-        {"DTCM", 0x20000000u, 128u * 1024u},
+        {"DTCM (all but the SWD link)", 0x20000000u, SWD_LINK_BASE - 0x20000000u},
         {"AXI SRAM (unused part)", axi, ((uint32_t)&_estack - 16u * 1024u - axi) & ~31u},
         {"SRAM1/2", 0x30000000u, 32u * 1024u},
         {"SRAM4", 0x38000000u, 16u * 1024u},

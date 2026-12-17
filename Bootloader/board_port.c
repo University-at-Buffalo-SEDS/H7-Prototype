@@ -11,8 +11,9 @@
  *                        (tests/test_board_layout.py checks them)
  *   OCTOSPI controllers  CubeMX MX_OCTOSPI1_Init()/MX_OCTOSPI2_Init()
  *                        (Core/Src/octospi.c, generated from the IOC)
- *   recovery             LCRP over USART2 (PD5/PD6 AF7, ST-Link V3 VCP),
- *                        300 ms listen window after every reset
+ *   recovery             LCRP over SWD (swd_link.h, any ST-Link) and over
+ *                        USART2 (PD5/PD6 AF7), 300 ms listen window after
+ *                        every reset
  *
  * FLASH_RESET# (PF14) / RAM_RESET# (PD13) use the template's default, which is
  * this board's wiring.
@@ -25,6 +26,7 @@
 #include "main.h"
 #include "octospi.h"
 #include "stm32h7xx_hal.h"
+#include "swd_link.h"
 
 #define RECOVERY_BAUD 115200u
 
@@ -58,11 +60,14 @@ bool launchcore_board_hyperram_controller_init(void)
     return g_h7_mx_init_errors == errors;
 }
 
-/* ------------------------------------------------------------------ LCRP over USART2 */
+/* ------------------------------------------------------------------ LCRP over USART2 and SWD */
+
+#define SWD_WRITE_TIMEOUT_MS 1000u
 
 static bool s_uart_ready;
+static bool s_over_swd; /* the last byte came over SWD, so the answer goes there */
 
-static void uart_init(void)
+static void link_init(void)
 {
     if (s_uart_ready) return;
     __HAL_RCC_GPIOD_CLK_ENABLE();
@@ -78,35 +83,51 @@ static void uart_init(void)
     USART2->CR1 = 0u;
     USART2->BRR = (pclk + RECOVERY_BAUD / 2u) / RECOVERY_BAUD;
     USART2->CR1 = USART_CR1_UE | USART_CR1_TE | USART_CR1_RE;
+    swd_link_init(false);
     s_uart_ready = true;
 }
 
-static bool uart_read_byte(uint8_t *byte, uint32_t timeout_ms)
+static bool link_read_byte(uint8_t *byte, uint32_t timeout_ms)
 {
-    uart_init();
+    link_init();
     const uint32_t start = HAL_GetTick();
     for (;;) {
+        if (swd_link_read(byte)) {
+            s_over_swd = true;
+            return true;
+        }
         const uint32_t isr = USART2->ISR;
         if ((isr & (USART_ISR_ORE | USART_ISR_FE | USART_ISR_NE)) != 0u)
             USART2->ICR = USART_ICR_ORECF | USART_ICR_FECF | USART_ICR_NECF;
         if ((isr & USART_ISR_RXNE_RXFNE) != 0u) {
             *byte = (uint8_t)USART2->RDR;
+            s_over_swd = false;
             return true;
         }
         if (HAL_GetTick() - start >= timeout_ms) return false;
     }
 }
 
-static void uart_write(const uint8_t *data, size_t len)
+static void link_write(const uint8_t *data, size_t len)
 {
-    uart_init();
+    link_init();
+    if (s_over_swd) {
+        const uint32_t start = HAL_GetTick();
+        while (len != 0u && HAL_GetTick() - start < SWD_WRITE_TIMEOUT_MS) {
+            const size_t sent = swd_link_write(data, len, HAL_GetTick());
+            data += sent;
+            len -= sent;
+            platform_feed_watchdog();
+        }
+        return;
+    }
     while (len-- != 0u) {
         while ((USART2->ISR & USART_ISR_TXE_TXFNF) == 0u) platform_feed_watchdog();
         USART2->TDR = *data++;
     }
 }
 
-static void uart_flush(void)
+static void link_flush(void)
 {
     if (!s_uart_ready) return;
     while ((USART2->ISR & USART_ISR_TC) == 0u) platform_feed_watchdog();
@@ -120,10 +141,10 @@ static uint32_t now_ms(void)
 const launchcore_lcrp_port_t *launchcore_lcrp_board_port(void)
 {
     static const launchcore_lcrp_port_t port = {
-        .read_byte = uart_read_byte,
-        .write = uart_write,
+        .read_byte = link_read_byte,
+        .write = link_write,
         .now_ms = now_ms,
-        .flush = uart_flush,
+        .flush = link_flush,
         .feed_watchdog = platform_feed_watchdog,
         .system_reset = platform_system_reset,
     };
@@ -136,11 +157,12 @@ bool launchcore_board_recovery_requested(void)
 }
 
 /* Hand USART2 back to its reset state so the application's CubeMX init starts
- * from a clean peripheral. */
+ * from a clean peripheral, and its stack area back before the jump. */
 void launchcore_board_recovery_deinit(void)
 {
     if (!s_uart_ready) return;
-    uart_flush();
+    link_flush();
+    swd_link_close();
     USART2->CR1 = 0u;
     __HAL_RCC_USART2_FORCE_RESET();
     __HAL_RCC_USART2_RELEASE_RESET();

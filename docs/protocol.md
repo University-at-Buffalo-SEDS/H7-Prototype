@@ -242,7 +242,13 @@ before anything is erased; a no-sign bench bootloader accepts an unsigned
 bundle (signature size 0). See [flight-keys.md](flight-keys.md). A power loss
 while the bootloader rewrites itself needs an ST-Link to recover.
 
-## 5. Bootloader recovery (USART2 via the ST-Link VCP, 115200 8N1)
+## 5. Bootloader recovery (SWD, or USART2 at 115200 8N1)
+
+The bootloader listens on both and answers on the one the request came from.
+Over SWD the bytes pass through two rings in DTCM at 0x2001E000 (SEGGER RTT
+layout, `Bootloader/swd_link.h`), which the host (`tools/swd_link.py`) reads and
+writes through OpenOCD while the CPU runs. The bootloader removes them before it
+starts the application, so the host never writes into application memory.
 
 The ActuatorBoard26 "LCRP" protocol:
 - Frame: `u32 magic 0x5052434C, u8 version 1, u8 opcode, u16 length, u32 offset, u32 crc32`, then the payload.

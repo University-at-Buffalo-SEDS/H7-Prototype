@@ -1,7 +1,8 @@
 /* Hardware test firmware: internal flash sector 0 only (it replaces the
  * bootloader until ./build.py flash puts it back), so metadata, settings and
  * the provisioning record in the other sectors survive. Data and stack in AXI
- * SRAM; ITCM, DTCM and SRAM1-4 stay free for the h7 test and DMA buffers. */
+ * SRAM; the top 8 KiB of DTCM carry the report to an ST-Link (swd_link.h);
+ * ITCM, the rest of DTCM and SRAM1-4 stay free for the h7 test and DMA buffers. */
 ENTRY(Reset_Handler)
 MEMORY
 {

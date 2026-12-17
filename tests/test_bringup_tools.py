@@ -102,10 +102,18 @@ class FlashOrchestration(unittest.TestCase):
             self.assertIn("./build.py flash --stage app --no-build" + flag + "\n", out)
 
     def test_app_stage(self):
-        cmd, _, _ = self.run_flash("--stage", "app", "--release", "--wait", "12")
+        cmd, _, _ = self.run_flash("--stage", "app", "--release", "--wait", "12", "--link", "uart")
         self.assertEqual((self.arg(cmd, "--stage"), self.arg(cmd, "--wait")), ("app,verify", "12"))
         self.assertEqual(self.arg(cmd, "--port"), "/dev/ttyACM9")
-        cmd, _, out = self.run_flash("--stage", "app", cli_found=None)
+        with mock.patch.object(build.swd_link, "find_openocd", return_value="/bin/openocd"):
+            cmd, _, _ = self.run_flash("--stage", "app", "--stm32prog-connect", "port=SWD sn=12")
+            self.assertEqual(cmd[2:4], ["/lc/tools", "port=SWD sn=12"])
+            self.assertTrue(cmd[1].endswith("flash_swd.py"))
+            self.assertIsNone(self.arg(cmd, "--port"))
+        with mock.patch.object(build.swd_link, "find_openocd", return_value=None), \
+                self.assertRaisesRegex(build.FriendlyError, "--link uart"):
+            self.run_flash("--stage", "app")
+        cmd, _, out = self.run_flash("--stage", "app", "--link", "uart", cli_found=None)
         self.assertIsNone(self.arg(cmd, "--programmer-cli"))
         self.assertIn("reset the board by hand", out)
         cmd, _, _ = self.run_flash("--stage", "app", "--manual-reset")

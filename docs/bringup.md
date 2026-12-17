@@ -14,7 +14,7 @@ before its boot-info (b) can be checked:
 | 0 | | Tools, builds, option bytes as shipped |
 | 0b | | The board's hardware, part by part, with the test firmware |
 | 1 | (a) | Supply, clock tree, OCTOSPI init, HyperFlash/HyperRAM probes in the bootloader |
-| 2 | (e) | LCRP recovery over USART2 / ST-Link VCP installs slot A |
+| 2 | (e) | LCRP recovery over SWD (or USART2) installs slot A |
 | 3 | (b) | The app receives the bootloader's boot-info (HyperRAM/HyperFlash OK) |
 | 4 | (c) | The app executes in place from slot A; an OTA writes slot B |
 | 5 | (d) | Erasing slot B while running from A stalls nothing and never trips IWDG1 (4 s) |
@@ -27,7 +27,11 @@ Conventions:
 - `CLI` is `STM32_Programmer_CLI` from STM32CubeCLT/CubeProgrammer.
   `./build.py` finds it on `PATH`, through `$STM32_PROGRAMMER_CLI`, or in the
   standard install locations.
-- Device paths are Linux ones: `/dev/ttyACM0` for the ST-Link V3 VCP (wired to
+- An ST-Link V2 is enough (P6: 2 SWDIO, 3 SWCLK; P5: 3 GND; 3V3 only with ST's
+  own probe, see [hardware-tests.md](hardware-tests.md)): flashing and the
+  hardware tests use SWD only, with OpenOCD 0.12 or newer. With a serial port on
+  USART2, `--link uart` uses that instead.
+- Device paths are Linux ones: `/dev/ttyACM0` for an ST-Link V3 VCP (wired to
   the board's USART2 header P5/P6, PD5/PD6), and `/dev/ttyACM1` for the
   board's own USB CDC port. On macOS they are `/dev/cu.usbmodem…`.
   `h7-ui ports` marks the board's port.
@@ -54,7 +58,8 @@ Conventions:
 2. Run `./build.py build`, then `./build.py build --release --encryption`.
    Both must finish with all eight artifacts listed as `[OK]`.
 3. Run `./build.py symbols`. Every row must be `[OK]`, none `not found`.
-4. Plug in the ST-Link and power the board from the bench supply. Set the
+4. Plug in the ST-Link and power the board from the bench supply: 6 V on J13,
+   never above 10 V ([hardware-tests.md](hardware-tests.md)). Set the
    current limit to about 300 mA for the first power-up, and note the idle
    current. The current figures in this checklist are estimates; adjust them
    once one board has been characterised.
@@ -118,7 +123,8 @@ recovery and keeps running. Its variables can be read live.
 | HyperFlash probe | read `g_hb_flash` (56 B), then `./build.py decode hbflash <file>` | `probed 1`, `id {0x0034, 0x006A, 0x001A}`, `id_ok True` | `cmd_lo_index` / `variable_latency` show which of the four probe combinations worked. If none worked: FLASH_RESET# (PF14) must be high; the HyperBus clock must be 52 MHz (OCTOSPI1 prescaler 5 on the 260 MHz HCLK); the flash defaults to 16 latency clocks (CFR1 MEMLAT = 1011b). |
 | HyperRAM | read `g_hb_ram` (8 B), then `./build.py decode hbram <file>` | `ok 1`, `cr0 0x8F1F` (6-clock fixed latency, memory test passed) | RAM_RESET# (PD13); OCTOSPI2 pins; then the CR0 latency. The part is IS66WVH64M8DBLL-166B1LI (schematic), which matches the template's `HB_RAM_PARAMS_IS66WVH64M8`. To try 7 clocks (`0x8F2F`, tacc 7) you need a board-owned copy of the template's `external_ram.c` passing a custom `hb_ram_params_t`, plus `OCTOSPI2.AccessTime` in `tools/gen_ioc.py`. |
 
-The LCRP listener can also be checked without a debugger:
+The LCRP listener answers when `./build.py flash --stage app` starts (step 2).
+With a serial port on USART2 it can also be checked by itself:
 
 ```sh
 .venv/bin/python build/Debug/_deps/sedslaunchcore-src/tools/launchcore_recover.py /dev/ttyACM0 --caps
@@ -155,8 +161,8 @@ Expected output:
 - `LCRP revision 2, bootloader version 3, signing off …` (the CAPS line);
 - `stage 2: H7-Prototype.slotA.launchcore.img v1.0.0, <n> bytes, UNSIGNED …`
   and a warning that a no-sign bench bootloader checks no signatures;
-- a progress bar at about 11 KiB/s. The Debug image (about 900 KB) takes
-  roughly 80 s. The bar pauses for about a second at every 256 KiB boundary:
+- a progress bar. Over USART2 it runs at about 11 KiB/s, so the Debug image
+  (about 900 KB) takes roughly 80 s; the speed over SWD is not measured yet. The bar pauses for about a second at every 256 KiB boundary:
   the lazy erase of the next sector;
 - `application installed and validated by the bootloader`, then
   `board reset into the application`.
@@ -173,8 +179,8 @@ If something fails:
 
 - `refusing image`: the image is linked for the wrong slot; rebuild.
 - No answer within 30 s:
-  - check the VCP wiring (P5/P6: PD5 TX, PD6 RX, AF7);
-  - make sure no serial monitor holds `/dev/ttyACM0`;
+  - check the SWD wires (P6 pins 2 and 3, GND on P5 pin 3; with `--link uart`: P5/P6, PD5 TX, PD6 RX, AF7);
+  - make sure no other program uses the ST-Link or the serial port;
   - check the bootloader is still in recovery (step 1);
   - retry with `--manual-reset`.
 - `recovery failed: …` with a status: LaunchCore `docs/recovery_protocol.md`

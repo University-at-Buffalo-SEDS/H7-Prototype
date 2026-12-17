@@ -353,7 +353,7 @@ def available() -> bool:
 def run(port, names: list[str], reset: Callable[[], None], timeout: float, manual_reset: bool = False,
         clock: Callable[[], float] = time.monotonic) -> Report:
     """Resets the board and shows its report until the user quits. `port` is an
-    open pyserial port with a short read timeout. The verdict is None when the
+    open pyserial port or SwdLink with a short read timeout. The verdict is None when the
     user quit early or the board never finished."""
     import curses
 
@@ -395,7 +395,8 @@ def run(port, names: list[str], reset: Callable[[], None], timeout: float, manua
                     notice = "The board did not finish. q quits; the steps show how far it came."
                 if report.started is None and now - report.begun > SILENCE_S:
                     notice = ("Press the board's RESET button now." if manual_reset else
-                              "Nothing from the board: check power on J13 and the ST-Link VCP wiring on P5/P6.")
+                              getattr(port, "silence_help",
+                                      "Nothing from the board: check power on J13 and the serial wires on P5/P6."))
             key = screen.getch()
             while key != -1:
                 if key in (ord("q"), ord("Q")):

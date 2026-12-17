@@ -22,7 +22,7 @@ ThreadX/USBX/FileX, CubeMX-generated drivers with board-owned code beside them.
 
 ```
 ./build.py build                       # bootloader + slot A/B app images + bootloader bundle + .h7fw (Release: signed)
-./build.py flash                       # bootloader over SWD, then app (+ provisioning) over the ST-Link VCP
+./build.py flash                       # bootloader over SWD, then app (+ provisioning) through it; an ST-Link V2 is enough
 ./build.py ota --port /dev/cu.usbmodemXXXX   # OTA over USB/SEDSnet (A/B), uses ui/ CLI
 ./build.py test                        # host tests (no hardware)
 ./build.py hwtest --all --run          # test a new board's hardware first (docs/hardware-tests.md)
@@ -103,16 +103,17 @@ ST-Link cannot program the HyperFlash (no external loader), so flashing happens 
    - `build.py` checks the device ID (0x483) and writes `H7-PrototypeBootloader.bin` at 0x08000000.
    - It erases the LaunchCore metadata sectors so the bootloader enters recovery.
    - It then resets the target.
-2. **Application**, over the bootloader's recovery protocol on USART2.
-   - Connection: the P5/P6 header, i.e. the ST-Link V3 VCP, at 115200 baud.
+2. **Application**, through the bootloader's recovery protocol (LCRP).
+   - Connection: the same SWD pins. OpenOCD moves the data through a buffer in RAM (`Bootloader/swd_link.h`), so an ST-Link V2, which has no serial port, is enough.
+   - `--link uart` (or `--port`) uses USART2 on the P5/P6 header at 115200 baud instead, e.g. with an ST-Link V3 VCP.
    - LCRP CAPS reports the bootloader's signing mode and keys. The tool refuses an image the bootloader would refuse before it sends anything.
    - It streams `H7-Prototype.slotA.launchcore.img`; the bootloader writes slot A and validates it (CRC32, SHA-256, and the Ed25519 signature on a signing bootloader).
 3. **Provisioning** (optional, `--provision-e2e <secret>`): a signed record with the vehicle's SEDSnet E2E key, bound to the MCU UID, stored by the bootloader in sector 6. Then the board resets into the application.
 
 ```
-./build.py flash                         # all stages (auto-detects the VCP)
+./build.py flash                         # all stages, over SWD
 ./build.py flash --stage bootloader [--erase-persist]
-./build.py flash --stage app [--port /dev/cu.usbmodemXXXX]
+./build.py flash --stage app [--link uart | --port /dev/cu.usbmodemXXXX]
 ./build.py flash --flight --provision-e2e e2e-h7-prototype   # + the vehicle's E2E key
 ./build.py flash --dry-run               # print every SWD/LCRP step, touch nothing
 ```
@@ -126,6 +127,7 @@ So stage 2 also works as the unbrick path.
 
 Requirements:
 - `STM32_Programmer_CLI` (STM32CubeCLT or CubeProgrammer)
+- OpenOCD 0.12 or newer (`brew install open-ocd`, `apt install openocd`), except with `--link uart`
 - Python dependencies (`tools/requirements.txt`: pyserial plus LaunchCore's pinned `cryptography`, `argon2-cffi`, `keyring`) need no manual install:
   - On first use `build.py` creates `.venv` in the repo and installs them into it. It uses your system `uv` when that is on PATH. A failing uv (often an unwritable cache) is retried without its cache, then with the venv's pip; without uv it uses `python3 -m venv` + pip.
   - LaunchCore's signing, key and flash tools run in the same environment and never create a venv of their own.

@@ -138,7 +138,7 @@ endforeach()
 # ---------------------------------------------------------------- bootloader
 # LaunchCore core + the stm32h7_external_basic template (platform, storage
 # routing, HyperRAM bring-up) + the STM32H7/HyperBus drivers. The board adds
-# only Bootloader/board_port.c (clock, OCTOSPI init, LCRP over USART2).
+# only Bootloader/board_port.c (clock, OCTOSPI init, LCRP over SWD and USART2).
 set(H7_BOOTLOADER ${CMAKE_PROJECT_NAME}Bootloader)
 set(_lc_core app_install boot_info boot_select bootloader_update bundle delta image_validate
     metadata persist recovery recovery_install recovery_lcrp storage storage_route main boot_jump
@@ -165,6 +165,7 @@ add_executable(${H7_BOOTLOADER}
     "${H7_LC_DRIVERS}/cortex_m/dwt_tick.c"
     "${H7_LC_DRIVERS}/cortex_m/cortex_m7_cache.c"
     "${CMAKE_SOURCE_DIR}/Bootloader/board_port.c"
+    "${CMAKE_SOURCE_DIR}/Bootloader/swd_link.c"
     "${CMAKE_SOURCE_DIR}/Core/Src/octospi.c"
     "${CMAKE_SOURCE_DIR}/Core/Src/system_stm32h7xx.c"
     "${CMAKE_SOURCE_DIR}/startup_stm32h735xx.s"

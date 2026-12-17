@@ -10,8 +10,8 @@ ST-Link cannot program HyperFlash, so a full flash is two stages:
      to 0x08000000, erases the LaunchCore metadata sectors so the bootloader
      stays in recovery, and resets the MCU.
   2. app: the slot-A image is streamed to the bootloader's recovery protocol
-     (LCRP, USART2 at 115200) over the ST-Link V3 virtual COM port. The
-     bootloader writes HyperFlash, validates CRC32 + SHA-256 (+ the Ed25519
+     (LCRP) over the same SWD pins (OpenOCD, tools/swd_link.py), so any
+     ST-Link will do; --link uart uses USART2 instead. The bootloader writes HyperFlash, validates CRC32 + SHA-256 (+ the Ed25519
      signature on a signing bootloader) and boots it.
   3. provision (optional): a provisioning record with the vehicle's SEDSnet
      E2E key, stored by the bootloader in internal flash (sector 6).
@@ -70,6 +70,7 @@ import hwtest  # noqa: E402
 import hwtest_tui  # noqa: E402
 import option_bytes  # noqa: E402
 import stlink  # noqa: E402
+import swd_link  # noqa: E402
 import venv_bootstrap  # noqa: E402
 from lc_formats import FormatError, parse_image_header  # noqa: E402
 
@@ -553,6 +554,18 @@ def resolve_vcp_port(explicit: Optional[str], comports=None) -> str:
     return ports[0]
 
 
+def recovery_port(args: argparse.Namespace, dry_run: bool = False) -> Optional[str]:
+    """Where the bootloader and the hardware tests talk to us: "swd" (any ST-Link,
+    the default) or a serial device wired to USART2."""
+    if args.port or args.link == "uart":
+        return args.port if dry_run else resolve_vcp_port(args.port)
+    if not dry_run and swd_link.find_openocd() is None:
+        raise FriendlyError("OpenOCD not found. It carries the data over SWD, which an ST-Link V2 without a serial "
+                            "port needs.\nInstall it (brew install open-ocd, or apt install openocd), set OPENOCD to "
+                            "its path, or wire USART2 and use --link uart.")
+    return swd_link.PORT
+
+
 E2E_KEY_ID = 0x48370001  # App/Inc/sedsnet_hw_crypto.h H7_E2E_KEY_ID
 FLASH_PROFILE_BASE = REPO_ROOT / "config" / "h7-prototype.flash.json"
 FLASH_PROFILE = "h7-prototype.flash.json"
@@ -603,9 +616,12 @@ def flash_stages(stage: str, provisioning: bool) -> str:
 
 def flash_command(build_dir: Path, profile_path: Path, args: argparse.Namespace, stages: str,
                   port: Optional[str], cli: Optional[str]) -> list[str]:
-    cmd = [sys.executable, str(launchcore_tool(build_dir, "launchcore_flash.py")),
+    tool = launchcore_tool(build_dir, "launchcore_flash.py")
+    start = [str(REPO_ROOT / "tools" / "flash_swd.py"), str(tool.parent), args.stm32prog_connect] \
+        if port == swd_link.PORT else [str(tool)]
+    cmd = [sys.executable, *start,
            "--profile", str(profile_path), "--stage", stages, "--wait", f"{args.wait:g}"]
-    if port:
+    if port and port != swd_link.PORT:
         cmd += ["--port", port]
     if cli:
         cmd += ["--programmer-cli", cli]
@@ -654,8 +670,8 @@ def do_flash(ui: UI, args: argparse.Namespace) -> None:
         if not args.manual_reset and not dry_run:
             ui.say("warn", "STM32_Programmer_CLI not found; you will need to reset the board by hand.")
     port = args.port
-    if stages != "bootloader" and not dry_run:
-        port = resolve_vcp_port(args.port)
+    if stages != "bootloader":
+        port = recovery_port(args, dry_run)
     profile_path = build_dir / FLASH_PROFILE
     import json
     profile_path.write_text(json.dumps(flash_profile(build_dir, layout, args.stm32prog_connect), indent=2) + "\n")
@@ -668,8 +684,10 @@ def do_flash(ui: UI, args: argparse.Namespace) -> None:
         raise FriendlyError(
             f"{error}\nPossible fixes:\n"
             "- Make sure the bootloader is flashed: ./build.py flash --stage bootloader\n"
-            "- Check that the ST-Link VCP is wired to the board's USART2 header (P5/P6) and that no "
-            "other program (serial monitor) has the port open.\n"
+            + ("- Check the ST-Link's SWD wires (P6: 2 SWDIO, 3 SWCLK; P5: 3 GND), and that no other program "
+               "(CubeIDE, a GDB server) uses it.\n" if port == swd_link.PORT else
+               "- Check that the serial adapter is wired to the board's USART2 header (P5/P6) and that no "
+               "other program (serial monitor) has the port open.\n") +
             "- Retry with --manual-reset and press RESET when prompted.\n"
             "- A signing bootloader refuses unsigned images: flash a Release build, or re-flash the "
             "bootloader stage of this build first.")
@@ -692,7 +710,7 @@ def hwtest_configure_command(names: list[str], args: argparse.Namespace) -> list
 
 
 def hwtest_monitor(port: str, reset_cmd: Optional[list[str]], names: list[str], follow: bool,
-                   tui: bool = False) -> Optional[str]:
+                   tui: bool = False, connect: str = "") -> Optional[str]:
     """The verdict, or None. tui: the live view; otherwise the board's text as it comes."""
     import serial  # type: ignore
 
@@ -701,10 +719,15 @@ def hwtest_monitor(port: str, reset_cmd: Optional[list[str]], names: list[str], 
             if not tui:
                 print("Press the board's RESET button now.")
             return
+        if port == swd_link.PORT:
+            link.reset()
+            return
         subprocess.run(reset_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL if tui else None)
 
     try:
-        with serial.Serial(port, hwtest.BAUD, timeout=0.05 if tui else 0.2) as link:
+        timeout = 0.05 if tui else 0.2
+        with (swd_link.open_link(connect, timeout) if port == swd_link.PORT else
+              serial.Serial(port, hwtest.BAUD, timeout=timeout)) as link:
             if not tui:
                 return hwtest.monitor(link, reset, hwtest.timeout_for(names), follow)
             report = hwtest_tui.run(link, names, reset, hwtest.timeout_for(names), reset_cmd is None)
@@ -716,6 +739,8 @@ def hwtest_monitor(port: str, reset_cmd: Optional[list[str]], names: list[str], 
             if report.verdict is None:
                 raise FriendlyError("Closed before the board finished, so there is no overall result.")
         return report.verdict
+    except swd_link.SwdError as error:
+        raise FriendlyError(f"SWD: {error}\nClose any other program that uses the ST-Link.")
     except serial.SerialException as error:
         raise FriendlyError(f"Serial port {port}: {error}\nClose any other terminal that has it open.")
     except subprocess.CalledProcessError as error:
@@ -744,7 +769,7 @@ def do_hwtest(ui: UI, args: argparse.Namespace) -> int:
 
     layout = load_board_layout()
     cli = require_cli(args.stm32prog_cli)
-    port = resolve_vcp_port(args.port)
+    port = recovery_port(args)
     try:
         device_id, output = stlink.probe_device_id(cli, args.stm32prog_connect)
     except (OSError, subprocess.SubprocessError) as error:
@@ -760,10 +785,10 @@ def do_hwtest(ui: UI, args: argparse.Namespace) -> int:
         what="STM32_Programmer_CLI")
     reset_cmd = None if args.manual_reset else stlink.reset_command(cli, args.stm32prog_connect)
     verdict = hwtest_monitor(port, reset_cmd, names, args.follow,
-                             tui=not args.no_tui and hwtest_tui.available())
+                             tui=not args.no_tui and hwtest_tui.available(), connect=args.stm32prog_connect)
     if verdict is None:
         ui.say("err", f"No result on {port}. If the LEDs show a result (green breathing = pass, red blinking = fail), "
-                      "check the USART2 wiring on P5/P6. D2 steady red = it stopped while starting the clocks.")
+                      "check the wiring (SWD: P6 pins 2 and 3, GND on P5 pin 3; USART2: P5/P6 pin 7). D2 steady red = it stopped while starting the clocks.")
         return 1
     ui.say({"PASS": "ok", "FAIL": "err"}.get(verdict, "warn"), f"Hardware test: {verdict}")
     return hwtest.EXIT_CODES[verdict]
@@ -1047,7 +1072,7 @@ def make_parser() -> argparse.ArgumentParser:
     b = sub.add_parser("build", help="Configure and build everything (bootloader, images, package).")
     add_build_options(b)
 
-    f = sub.add_parser("flash", help="Flash the bootloader over SWD and the app over the recovery link.")
+    f = sub.add_parser("flash", help="Flash the bootloader, then the app through it. An ST-Link on SWD is enough.")
     add_build_options(f)
     f.add_argument("--stage", choices=["all", "bootloader", "app", "provision"], default="all",
                    help="all (default) = bootloader, app, provisioning (if any), reset; app = everything "
@@ -1061,7 +1086,10 @@ def make_parser() -> argparse.ArgumentParser:
                    help="Do not bind the provisioning record to this MCU's UID.")
     f.add_argument("--dry-run", action="store_true",
                    help="Print every programmer command and LCRP step; touch nothing.")
-    f.add_argument("--port", help="ST-Link VCP serial device (auto-detected with pyserial).")
+    f.add_argument("--link", choices=["swd", "uart"], default="swd",
+                   help="swd (default): everything over the ST-Link's SWD pins, needs OpenOCD. "
+                        "uart: USART2 through an ST-Link V3 VCP.")
+    f.add_argument("--port", help="Serial device on USART2; implies --link uart.")
     persist = f.add_mutually_exclusive_group()
     persist.add_argument("--erase-persist", action="store_true",
                          help="Also erase the persistent store (internal sectors 3-4).")
@@ -1081,7 +1109,7 @@ def make_parser() -> argparse.ArgumentParser:
         "hwtest", help="Build (and --run) a small firmware that tests the board itself, part by part.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Hardware test firmware: bare metal, without the bootloader, RTOS, SEDSnet or h7-ui.\n"
-                    "Pick any combination of tests. Results are plain text on the ST-Link VCP (115200 8N1)\n"
+                    "Pick any combination of tests. Results come over SWD (any ST-Link) and USART2 (115200 8N1)\n"
                     "and on the LEDs: green breathing = pass, red blinking = fail, amber = something skipped\n"
                     "(with --leds, a pass shows the RGB breathing instead). Details: docs/hardware-tests.md.",
         epilog="Exit code with --run: 0 pass, 1 fail or no answer, 3 incomplete (a test was skipped).\n\n"
@@ -1110,7 +1138,10 @@ def make_parser() -> argparse.ArgumentParser:
     h.add_argument("--no-tui", action="store_true",
                    help="With --run: print the board's text and exit with the result, instead of the live view "
                         "that stays open until q. Automatic when the output is not a terminal.")
-    h.add_argument("--port", help="ST-Link VCP serial device (auto-detected with pyserial).")
+    h.add_argument("--link", choices=["swd", "uart"], default="swd",
+                   help="swd (default): everything over the ST-Link's SWD pins, needs OpenOCD. "
+                        "uart: USART2 through an ST-Link V3 VCP.")
+    h.add_argument("--port", help="Serial device on USART2; implies --link uart.")
     h.add_argument("--manual-reset", action="store_true", help="Press RESET by hand instead of an SWD reset.")
     h.add_argument("--stm32prog-cli", help="STM32_Programmer_CLI path "
                                            "(default: $STM32_PROGRAMMER_CLI, PATH, standard installs).")
