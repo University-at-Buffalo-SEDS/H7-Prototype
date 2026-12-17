@@ -46,7 +46,9 @@ class BoardLayout(unittest.TestCase):
                    (b["BOARD_METADATA0_BASE"], b["BOARD_METADATA_BYTES"]),
                    (b["BOARD_METADATA1_BASE"], b["BOARD_METADATA_BYTES"]),
                    (b["BOARD_PERSIST_BASE"], b["BOARD_PERSIST_SIZE"]),
-                   (b["BOARD_BOOTLOADER_STAGING_BASE"], b["BOARD_BOOTLOADER_STAGING_SIZE"])]
+                   (b["BOARD_PROVISION_BASE"], b["BOARD_PROVISION_SIZE"]),
+                   (b["BOARD_BOOTLOADER_COPY_A_BASE"], b["BOARD_BOOTLOADER_STAGING_SIZE"]),
+                   (b["BOARD_BOOTLOADER_COPY_B_BASE"], b["BOARD_BOOTLOADER_STAGING_SIZE"])]
         end = b["LAUNCHCORE_INTERNAL_FLASH_BASE"] + b["LAUNCHCORE_INTERNAL_FLASH_SIZE"]
         for base, size in regions:
             self.assertEqual((base - b["LAUNCHCORE_INTERNAL_FLASH_BASE"]) % sector, 0)
@@ -66,6 +68,65 @@ def launchcore_clock_header():
             ROOT, "build/*/_deps/sedslaunchcore-src/bootloader/include/launchcore/drivers/stm32h7_clock.h"))):
         return open(cand).read()
     return None
+
+
+class FirstBoot(unittest.TestCase):
+    """What kept the application from starting on the first board."""
+
+    @staticmethod
+    def body(path, name):
+        src = open(os.path.join(ROOT, path)).read()
+        return src.split(name + "(void)\n{", 1)[1].split("\n}", 1)[0]
+
+    def test_old_cache_contents_are_dropped_before_anything_else(self):
+        body = self.body("Bootloader/board_port.c", "void launchcore_board_clock_init")
+        self.assertLess(body.index("SCB_InvalidateDCache"), body.index("launchcore_stm32h7_clock_init"))
+
+    def test_bootloader_led_is_released_before_the_jump(self):
+        self.assertIn("breathe_start();", self.body("Bootloader/board_port.c", "void launchcore_board_clock_init"))
+        body = self.body("Bootloader/board_port.c", "void launchcore_board_recovery_deinit")
+        # Before the early return that skips the recovery links.
+        self.assertLess(body.index("breathe_stop();"), body.index("return;"))
+
+    def test_one_read_after_the_hyperram_delay_is_thrown_away(self):
+        body = self.body("Bootloader/board_port.c", "bool launchcore_board_hyperram_controller_init")
+        self.assertLess(body.index("memory_bus_read_delay"), body.index("HYPERRAM_MAPPED"))
+
+    def test_fast_memory_clock_is_tried_before_mapped_mode(self):
+        """The trial must end by itself: a mapped read without a strobe never does."""
+        bus = open(os.path.join(ROOT, "Bootloader/memory_bus.c")).read()
+        trial = bus[bus.index("static bool transfer("):bus.index("uint32_t memory_bus_flash_speed_up")]
+        self.assertNotIn("0x7000", trial)
+        self.assertNotIn("0x9000", trial)
+        for name, reset in (("ram", "OSPI2"), ("flash", "OSPI1")):
+            body = bus[bus.index(f"uint32_t memory_bus_{name}_speed_up"):].split("\n}\n")[0]
+            self.assertLess(body.index("memory_bus_clock("), body.index("back_to_slow("))
+            self.assertIn(f"__HAL_RCC_{reset}_FORCE_RESET", bus)
+
+    def test_first_stage_and_bootloader_agree(self):
+        """Frozen: boards carry the first stage for good. A change here makes every
+        new bootloader unusable on them."""
+        layout = open(os.path.join(ROOT, "Bootloader/board_config.h")).read()
+        config = open(os.path.join(ROOT, "Bootloader/board_launchcore_config.h")).read()
+        cmake = open(os.path.join(ROOT, "cmake/launchcore_h7.cmake")).read()
+        value = lambda text, name: int(re.search(rf"#define {name} (0x[0-9A-Fa-f]+)u", text)[1], 16)
+        self.assertEqual(value(layout, "BOARD_BOOTLOADER_COPY_A_BASE"), 0x080A0000)
+        self.assertEqual(value(layout, "BOARD_BOOTLOADER_COPY_B_BASE"), 0x080E0000)
+        self.assertEqual(value(layout, "BOARD_BOOTLOADER_STAGING_SIZE"), 0x20000)
+        self.assertEqual(value(config, "LAUNCHCORE_FIRST_STAGE_HANDOFF"), 0x20000080)
+        self.assertEqual(value(config, "LAUNCHCORE_BOOTLOADER_RAM_BASE"), 0x24000000)
+        self.assertIn("RAM_BASE 0x24000000 HANDOFF 0x20000080 STACK 0x20001000", cmake)
+
+    def test_crc_state_is_set_before_bss_exists(self):
+        body = self.body("App/Src/h7_boot_info.c", "bool launchcore_xip_external_ram_ready")
+        self.assertLess(body.index("launchcore_crc32_self_test"), body.index("launchcore_boot_info_read"))
+
+    def test_sd_thread_stack_fits_its_pool(self):
+        """A ThreadX byte pool needs some of its bytes for itself."""
+        def size(path, name):
+            return eval(re.search(rf"#define {name} +([0-9*]+)", open(os.path.join(ROOT, path)).read())[1])
+        stack = size("FileX/App/app_filex.c", "FX_APP_THREAD_STACK_SIZE")
+        self.assertGreaterEqual(size("AZURE_RTOS/App/app_azure_rtos_config.h", "FX_APP_MEM_POOL_SIZE"), stack + 64)
 
 
 class ClockTree(unittest.TestCase):

@@ -20,7 +20,12 @@ bool hwt_check(bool ok, const char *fmt, ...) __attribute__((format(printf, 2, 3
  * of its own: the next hwt_check() reports that. */
 void hwt_doing(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void hwt_info(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* A fault the board works without: shown, but the test still passes. */
+void hwt_warn(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void hwt_skip(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* "1234 good, 0 bad words": the live view adds these up. */
+#define HWT_WORDS_FMT "%lu good, %lu bad words"
+#define HWT_WORDS(f) (unsigned long)((f)->checked - (f)->errors), (unsigned long)(f)->errors
 /* Prints address, data and suspect-bit details when f has errors. bus8: the
  * memory has an 8-bit bus, so name DQ lines. */
 bool hwt_check_faults(const hwt_fault_t *f, bool bus8, const char *what);
@@ -39,7 +44,7 @@ void hwt_delay_us(uint32_t us);
 bool hwt_core_clock(uint32_t n, uint32_t p);
 
 /* ---- clock sweeps. Recorded over a watchdog reset, so a stall is reported
- * with its clock. headroom: faster than the firmware runs this part, so a
+ * with its clock. headroom: faster than the firmware needs to run this part, so a
  * failure or stall there is a limit and not a fault. Enter headroom only when
  * everything else in the test has passed. */
 void hwt_sweep_step(uint32_t khz, bool headroom);
@@ -56,6 +61,9 @@ void hwt_sweep_passed(uint32_t khz);
 void hwt_map_hyperram(bool cached);
 void hwt_unmap_hyperram(void); /* before the controller leaves memory-mapped mode */
 void hwt_map_hyperflash(void);
+
+/* From the RNG unit (test_h7.c); false if it does not work. */
+bool hwt_random(uint32_t *value);
 
 /* ---- LED engine (leds.c): software PWM from TIM7, also feeds the watchdog */
 void hwt_leds_start(void);

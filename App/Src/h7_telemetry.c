@@ -16,6 +16,7 @@
 #include "leds.h"
 #include "link_framing.h"
 #include "ota_stream.h"
+#include "rng.h"
 #include "sedsnet.h"
 #include "sedsnet_hw_crypto.h"
 #include "stm32h7xx_hal.h"
@@ -214,6 +215,10 @@ static bool router_create(void)
     static const SedsLocalEndpointDesc locals[] = {
         {.endpoint = SEDS_EP_H7_PROTOTYPE, .packet_handler = board_endpoint, .packed_handler = NULL, .user = NULL},
     };
+    /* A new restart ID every boot: with a repeated one the UI takes our frames
+     * for copies of the previous run's and drops them. */
+    uint32_t entropy;
+    if (HAL_RNG_GenerateRandomNumber(&hrng, &entropy) == HAL_OK) seds_set_boot_entropy(entropy);
 #if H7_ENABLE_ENCRYPTION
     uint8_t key[32];
     uint32_t key_id;
@@ -266,6 +271,11 @@ static VOID telemetry_thread_entry(ULONG arg)
     }
     (void)tx_mutex_put(&s_router_mutex);
     h7_log("H7 Prototype %s up (slot %c)", H7_APP_VERSION_STRING, h7_active_slot() ? 'B' : 'A');
+    /* The bootloader chose these (Bootloader/memory_bus.h). */
+    const uint32_t khz = HAL_RCC_GetHCLKFreq() / 1000u;
+    h7_log("memory clocks: flash %lu kHz, RAM %lu kHz",
+           (unsigned long)(khz / (((OCTOSPI1->DCR2 & OCTOSPI_DCR2_PRESCALER) >> OCTOSPI_DCR2_PRESCALER_Pos) + 1u)),
+           (unsigned long)(khz / (((OCTOSPI2->DCR2 & OCTOSPI_DCR2_PRESCALER) >> OCTOSPI_DCR2_PRESCALER_Pos) + 1u)));
 
     for (;;) {
         g_telemetry_heartbeat++;

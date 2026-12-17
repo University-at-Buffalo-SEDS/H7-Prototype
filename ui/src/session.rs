@@ -73,12 +73,13 @@ pub fn make_router(hostname: &str, handlers: Vec<EndpointHandler>, link: &LinkCo
 /// `max_frame_bytes` keeps every emitted frame within the envelope's 2048-byte
 /// limit: SEDSnet discovery/schema frames are larger (~4.8 KB) and are split
 /// into CRC-terminated side-transport chunks that the peer router reassembles.
+///
+/// The firmware opens its side with `seds_router_add_side_packed_small_packets`:
+/// most frames then leave out the header and refer to an earlier full one. A
+/// side without that transport drops them without an error.
 pub fn side_options() -> RouterSideOptions {
-    RouterSideOptions {
-        reliable_enabled: true,
-        max_frame_bytes: framing::MAX_PAYLOAD,
-        ..RouterSideOptions::default()
-    }
+    RouterSideOptions { reliable_enabled: true, ..RouterSideOptions::default() }
+        .with_small_packet_transport(framing::MAX_PAYLOAD)
 }
 
 /// A decoded board -> host packet.

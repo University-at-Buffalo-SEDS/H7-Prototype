@@ -85,7 +85,7 @@ fn cli_status_and_ota_over_pty() {
     let pkg = build_test_package("1.2.3", (&img_a, 0x9004_0000), (&img_b, 0x9104_0000), None);
     let dir = std::env::temp_dir().join(format!("h7ui-cli-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let pkg_path = dir.join("fw.h7fw");
+    let pkg_path = dir.join("fw.seds");
     std::fs::write(&pkg_path, pkg).unwrap();
 
     let (board, _slave, port) = pty_board(&state);

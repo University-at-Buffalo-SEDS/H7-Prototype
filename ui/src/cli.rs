@@ -35,8 +35,12 @@ pub struct GuiArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct LinkArgs {
-    /// Enable SEDSnet E2E encryption (FORCE_ALL, key id 0x48370001).
+    /// Talk without SEDSnet E2E encryption (FORCE_ALL, key id 0x48370001), which is on by
+    /// default: for firmware built with --no-encryption.
     #[arg(long)]
+    pub no_encrypt: bool,
+    /// The default; accepted for older scripts.
+    #[arg(long, hide = true, conflicts_with = "no_encrypt")]
     pub encrypt: bool,
     /// Key file: 64 hex characters (default: config/dev_e2e.key).
     #[arg(long, value_name = "FILE")]
@@ -45,10 +49,10 @@ pub struct LinkArgs {
 
 impl LinkArgs {
     pub fn link(&self) -> Result<LinkConfig> {
-        if !self.encrypt && self.key_file.is_some() {
-            eprintln!("note: --key-file given without --encrypt; encryption stays off");
+        if self.no_encrypt && self.key_file.is_some() {
+            eprintln!("note: --key-file does nothing with --no-encrypt");
         }
-        LinkConfig::from_key_file(self.encrypt, self.key_file.as_deref())
+        LinkConfig::from_key_file(!self.no_encrypt, self.key_file.as_deref())
     }
 }
 
@@ -80,7 +84,15 @@ pub enum Cmd {
         #[arg(long)]
         quiet_data: bool,
     },
-    /// Update firmware over SEDSnet (.h7fw, .launchcore.img or .lcbundle).
+    /// Reboot the board into its bootloader, which then waits for firmware (build.py flash --link usb).
+    Recovery {
+        /// Serial device (auto-detected by USB VID/PID when omitted).
+        #[arg(long)]
+        port: Option<String>,
+        #[command(flatten)]
+        link: LinkArgs,
+    },
+    /// Update firmware over SEDSnet (.seds, .launchcore.img or .lcbundle).
     Ota {
         /// Serial device (auto-detected by USB VID/PID when omitted).
         #[arg(long)]
@@ -92,9 +104,16 @@ pub enum Cmd {
         /// CHUNK data size in bytes (multiple of 32; capped by the board's max_chunk).
         #[arg(long, default_value_t = DEFAULT_CHUNK)]
         chunk: usize,
-        /// Install the bootloader bundle (from a .h7fw package); implied for .lcbundle.
+        /// Install only the bootloader. Without one of these three options, the board gets
+        /// what it needs: the application, and the bootloader when the file has a newer one.
         #[arg(long)]
         bootloader: bool,
+        /// Install only the application.
+        #[arg(long, conflicts_with = "bootloader")]
+        application: bool,
+        /// Install both in one transfer (what happens anyway when both are needed).
+        #[arg(long, conflicts_with_all = ["bootloader", "application"])]
+        combined: bool,
         /// Retries per request on timeout.
         #[arg(long, default_value_t = 5)]
         retries: u32,
@@ -136,11 +155,34 @@ pub fn run(cmd: Cmd) -> Result<i32> {
             }
             Ok(0)
         }
+        Cmd::Recovery { port, link } => {
+            let port = serial::resolve_port(port.as_deref())?;
+            let mut s = open_session(&port, &link.link()?)?;
+            wait_status(&mut s, Duration::from_secs(10)).context("the board does not answer")?;
+            s.send_system(SystemOp::RebootToRecovery)?;
+            let sent = Instant::now();
+            // The port goes away when the board resets.
+            while sent.elapsed() < Duration::from_secs(5) {
+                if s.pump().is_err() {
+                    println!("the board is rebooting into recovery");
+                    return Ok(0);
+                }
+            }
+            bail!("the board did not reboot (an update may be running)")
+        }
         Cmd::Monitor { port, link, quiet_data } => monitor(port, link.link()?, quiet_data),
-        Cmd::Ota { port, file, link, chunk, bootloader, retries, timeout_ms, no_wait } => {
+        Cmd::Ota { port, file, link, chunk, bootloader, application, combined, retries, timeout_ms, no_wait } => {
             let link = link.link()?;
             let source = FirmwareSource::load(&file)?;
-            let kind = if bootloader { UpdateKind::Bootloader } else { source.default_kind() };
+            let kind = if bootloader {
+                UpdateKind::Bootloader
+            } else if application {
+                UpdateKind::Application
+            } else if combined {
+                UpdateKind::Combined
+            } else {
+                source.default_kind()
+            };
             eprintln!("firmware: {}", source.describe());
             if chunk == 0 || chunk % 32 != 0 {
                 bail!("--chunk must be a non-zero multiple of 32");

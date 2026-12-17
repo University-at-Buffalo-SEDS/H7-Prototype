@@ -11,7 +11,7 @@ The board is an STM32H735IGK6 at 520 MHz with:
 - micro-SD on SDMMC1
 - 4 buffered ADC inputs
 - 2 buffered DAC outputs (SMA)
-- 3 RGB status LEDs
+- 3 RGB status LEDs: D2 breathes blue while the bootloader runs (never off); all three turn green once the application runs
 - CAN-FD
 - USB-C (CDC)
 - UART4 and USART2 (ST-Link VCP header)
@@ -21,7 +21,7 @@ conventions of the other SEDS boards: LaunchCore bootloader, SEDSnet,
 ThreadX/USBX/FileX, CubeMX-generated drivers with board-owned code beside them.
 
 ```
-./build.py build                       # bootloader + slot A/B app images + bootloader bundle + .h7fw (Release: signed)
+./build.py build                       # bootloader + slot A/B app images + bootloader bundle + .seds (Release: signed)
 ./build.py flash                       # bootloader over SWD, then app (+ provisioning) through it; an ST-Link V2 is enough
 ./build.py ota --port /dev/cu.usbmodemXXXX   # OTA over USB/SEDSnet (A/B), uses ui/ CLI
 ./build.py test                        # host tests (no hardware)
@@ -33,13 +33,13 @@ cd ui && cargo run --release           # host UI
 
 ```
 internal flash (1 MiB)                    HyperFlash (64 MiB, XIP @ 0x90000000)
-0x08000000 bootloader (LaunchCore) 128K   0x90000000 guard sector (never written)
+0x08000000 first stage (never changes) 128K 0x90000000 guard sector (never written)
 0x08020000 metadata copy 0          128K  0x90040000 slot A  16 MiB  (vector table +0x400)
 0x08040000 metadata copy 1          128K  0x91040000 slot B  16 MiB  (vector table +0x400)
 0x08060000 persistent store         256K  0x92040000 free
-0x080A0000 bootloader update staging 128K
-0x080C0000 reserved                 256K  HyperRAM (64 MiB @ 0x70000000)
-                                          16 MiB heap (malloc + SEDSnet TLSF), 48 MiB capture ring
+0x080A0000 bootloader copy A        128K
+0x080C0000 provisioning record      128K  HyperRAM (64 MiB @ 0x70000000)
+0x080E0000 bootloader copy B        128K  16 MiB heap (malloc + SEDSnet TLSF), 48 MiB capture ring
 ```
 
 The memory map lives in `Bootloader/board_config.h`. Linker scripts,
@@ -49,7 +49,7 @@ between the two.
 
 - **Bootloader**, from internal flash. It is almost entirely LaunchCore:
   - the core, the `stm32h7_external_basic` template (platform, storage routing, HyperRAM bring-up) and the STM32H7/HyperBus drivers in `bootloader/drivers/`;
-  - plus `Bootloader/board_port.c` (clock config, CubeMX OCTOSPI init, LCRP over USART2) and `Bootloader/board_launchcore_config.h`.
+  - plus `Bootloader/board_port.c` (clock config, CubeMX OCTOSPI init, LCRP over SWD, USB and USART2) and `Bootloader/board_launchcore_config.h`.
 
   It:
   - Brings up the full clock tree (direct SMPS, VOS0, 25 MHz TCXO → 520 MHz).
@@ -77,12 +77,15 @@ between the two.
 
 ## LaunchCore version
 
-`cmake/launchcore_fetch.cmake` pins LaunchCore to the `v3.0.0` release (`125b7db`):
+`cmake/launchcore_fetch.cmake` pins LaunchCore to the `v3.1.0` release (`e50d0ba`):
 
 - Ed25519-signed images, bundles and provisioning records;
 - a provisioning record in internal flash sector 6;
 - LCRP revision 2;
 - CRC-32 on the CRC unit and SHA-256 on the HASH peripheral, in both images.
+
+To build against a checkout instead: `./build.py build --launchcore
+../SEDSLauchCore`. Each build directory remembers it; `--launchcore pinned` goes back.
 
 No local patches are carried. `mkimage.py` takes the vector count from each
 slot's ELF and refuses a vector table that isn't aligned for VTOR.
@@ -95,6 +98,31 @@ Signing depends on the build mode ([docs/flight-keys.md](docs/flight-keys.md)):
   `keys/seds-signing.lckey`. The passphrase is asked once per build, unless it
   is stored with `launchcore_keys.py remember`.
 
+## Fast functions
+
+The application runs from HyperFlash. A function that runs often or must be quick
+can run from the STM32's own memory instead, with one word in front of it:
+
+```c
+#include "launchcore/fast.h"
+
+LAUNCHCORE_FAST static void process_half(...)        /* ITCM RAM: fastest */
+```
+
+Examples in use: `process_half` (`App/Src/capture.c`), `capture_ring_write`
+(`App/Src/capture_ring.c`) and `link_crc32` with its table in DTCM
+(`App/Src/link_framing.c`). `cmake/launchcore_h7.cmake` also moves the library's
+`memcpy` and `memset`. The build prints how much ITCM is used. The macros, a Kalman
+filter example and the set-up for another board are in LaunchCore's
+`docs/fast_functions.md`. Its second macro, `LAUNCHCORE_FLASH_FAST`, needs a free
+sector of internal flash; this board has none, they hold the two bootloader copies.
+
+## Memory clocks
+
+The bootloader starts HyperRAM and HyperFlash at 52 MHz, tries 86.6 MHz and keeps it
+if the memory passes ([docs/hardware-tests.md](docs/hardware-tests.md)). The
+application logs the clocks in use when it starts.
+
 ## Flashing (multi-stage)
 
 ST-Link cannot program the HyperFlash (no external loader), so flashing happens in stages. `build.py flash` runs LaunchCore's `tools/launchcore_flash.py` with a board profile (`config/h7-prototype.flash.json` plus the layout from `board_config.h`, written to `build/<config>/h7-prototype.flash.json`):
@@ -105,6 +133,7 @@ ST-Link cannot program the HyperFlash (no external loader), so flashing happens 
    - It then resets the target.
 2. **Application**, through the bootloader's recovery protocol (LCRP).
    - Connection: the same SWD pins. OpenOCD moves the data through a buffer in RAM (`Bootloader/swd_link.h`), so an ST-Link V2, which has no serial port, is enough.
+   - `--link usb` sends the application through the bootloader's own USB port on J12 (serial port 1209:0002, only there while the bootloader waits in recovery). With `--stage app` it needs no ST-Link: a running application is asked to reboot into recovery. The bootloader itself goes in over SWD once; later ones with `./build.py ota --bootloader`.
    - `--link uart` (or `--port`) uses USART2 on the P5/P6 header at 115200 baud instead, e.g. with an ST-Link V3 VCP.
    - LCRP CAPS reports the bootloader's signing mode and keys. The tool refuses an image the bootloader would refuse before it sends anything.
    - It streams `H7-Prototype.slotA.launchcore.img`; the bootloader writes slot A and validates it (CRC32, SHA-256, and the Ed25519 signature on a signing bootloader).
@@ -140,39 +169,48 @@ Requirements:
 Use the UI's Firmware tab, or the CLI:
 
 ```
-./build.py ota --port /dev/cu.usbmodemXXXX                        # build/Debug/H7-Prototype.h7fw
-ui/target/release/h7-ui ota --port /dev/cu.usbmodemXXXX H7-Prototype.h7fw
-ui/target/release/h7-ui ota --port ... --bootloader build/Debug/H7-Prototype.bootloader.lcbundle
+./build.py ota --port /dev/cu.usbmodemXXXX                        # build/Debug/H7-Prototype.seds
+ui/target/release/h7-ui ota --port /dev/cu.usbmodemXXXX H7-Prototype.seds
 ```
 
-- `.h7fw` packages contain both slot images and the bootloader bundle, all signed (Release/flight) or all unsigned (Debug, for no-sign bench bootloaders). `manifest.json` records which.
+The tools look at the package and at the board and send what is needed: the
+firmware, and the bootloader too when the package has a newer one that the board
+can take. To choose yourself, use the buttons in the UI or `--application`,
+`--bootloader` or `--combined`.
+
+- `.seds` is the same package format for every SEDS board (LaunchCore
+  `docs/seds_package.md`); the board's name is inside. These packages contain both slot images and the bootloader bundle, all signed (Release/flight) or all unsigned (Debug, for no-sign bench bootloaders). `manifest.json` records which.
 - The board resets into the new slot and the bootloader validates it.
 - The app confirms itself once the ground link is up (a host command arrived, at least 5 s uptime), or
   after 10 s of healthy running (App/Inc/boot_confirm.h). Three unconfirmed boots roll back.
 
 **Bootloader updates:**
-- The bundle is staged in internal flash and applied by the bootloader from RAM on the next reset.
+- There are two bootloader copies, and a first stage of 700 bytes in sector 0 that starts one of them and is never updated (LaunchCore `docs/two_bootloader_copies.md`). An update goes into the copy that does not run.
+- The new bootloader starts on trial. Once the app has confirmed itself, the new copy is the one that starts. After a crash, a hang (a watchdog ends it after about 32 s) or a power loss before that, the old copy starts again and the update counts as failed.
 - It is accepted only if `H7_BOOTLOADER_VERSION` is higher than the running bootloader's version.
 - A signing bootloader accepts it only with a valid Ed25519 signature by a key in its table (the team key); it checks before erasing anything. A no-sign bench bootloader accepts any bundle.
-- A power loss during the few hundred milliseconds of the rewrite needs an ST-Link to recover.
+- Boards with bootloader 4 or older need `./build.py flash --release` with an ST-Link once. Settings are kept. Until then the tools send them only the firmware.
 
 Protocol details: `docs/protocol.md`.
 
-## Encryption (testing)
+## Encryption
 
 ```
-./build.py build --encryption [--key-file config/dev_e2e.key]
-ui/target/release/h7-ui --encrypt --key-file config/dev_e2e.key
+./build.py build [--key-file config/dev_e2e.key]
+ui/target/release/h7-ui [--key-file config/dev_e2e.key]
 ```
 
-This enables SEDSnet end-to-end encryption (FORCE_ALL, key id 0x48370001).
+SEDSnet end-to-end encryption (FORCE_ALL, key id 0x48370001) is on by default in the
+firmware and in h7-ui. Both must have the same setting and key, or they cannot talk. To
+turn it off: `./build.py build --no-encryption`, and `h7-ui --no-encrypt` or the
+Encryption switch on the System page.
 - The key comes from the board's provisioning record (`./build.py flash --provision-e2e <secret>`). Non-flight builds fall back to the compiled-in `config/dev_e2e.key` when the board has none; flight images contain no key (`App/Src/h7_e2e.c`).
 - The firmware registers a native provider (`App/Src/sedsnet_hw_crypto.c`) running SEDSnet's HMAC-SHA256 stream/tag scheme on the H735 **HASH accelerator**.
 - The host uses SEDSnet's software implementation of the same scheme with the same key.
 
 ## Flight builds
 
-`./build.py build --flight --encryption` builds into `build/Flight`. It is always signed
+`./build.py build --flight` builds into `build/Flight`. It is always signed
 with the team key, and the images carry no E2E key, which is provisioned at flash time. It
 refuses `--no-sign`, `--key-file` and `--no-watchdog`. After the build it checks every
 signature and scans the artifacts for the development key. Details, the passphrase, vehicle
@@ -185,7 +223,7 @@ protection proposal: `docs/flash-protection.md`.
 |---|---|---|
 | Live sensor readings (BUFFER1..4, calibrated V) | `capture.c` | H7_ADC_SAMPLES |
 | Data capture: TIM6-triggered ADC → circular DMA → HyperRAM ring → host stream + SD files in large chunks | `capture.c`, `capture_ring.c`, `sd_logger.c` | H7_CAPTURE_COMMAND/STATUS, H7_ADC_BLOCK |
-| LEDs: set, built-in patterns, custom sequences | `leds.c`, `led_sequencer.c` | H7_LED_COMMAND/STATE |
+| LEDs: set, built-in patterns (also fading: breathe, unicorn vomit), custom sequences | `leds.c`, `led_sequencer.c` | H7_LED_COMMAND/STATE |
 | DAC waveforms (DC/sine/square/triangle/saw), TIM2/TIM4 → DMA | `dac_out.c`, `dac_waveform.c` | H7_DAC_COMMAND/STATUS |
 | DAQ config (rates, channels, gain/offset, SD chunk, ring size), persisted | `h7_config*.c` | H7_CONFIG(_SET) |
 | Status (slot, versions, temps, heap, link stats, SD) | `h7_app.c` | H7_STATUS |

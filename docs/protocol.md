@@ -45,7 +45,7 @@ The board's hostname is `H7`. It announces discovery on connect.
 |---|---|---|
 | 0 | u8 | version = 1 |
 | 1 | u8 | active_slot (0 = A, 1 = B, 255 = unknown) |
-| 2 | u8 | flags: b0 boot pending confirm, b1 SD present, b2 SD mounted, b3 USB host connected, b4 SEDSnet encryption on, b5 HyperRAM OK, b6 HyperFlash OK |
+| 2 | u8 | flags: b0 boot pending confirm, b1 SD present, b2 SD mounted, b3 USB host connected, b4 SEDSnet encryption on, b5 HyperRAM OK, b6 HyperFlash OK, b7 two bootloader copies |
 | 3 | u8 | capture_state (see H7_CAPTURE_STATUS) |
 | 4 | u32 | uptime_ms |
 | 8 | u32 | app_version (packed `major<<24 \| minor<<16 \| patch<<8 \| build`) |
@@ -103,7 +103,7 @@ code or CubeMX setting uses it.
 
 ### H7_LED_STATE (12 B)
 `u8 version, u8 mode (0 static, 1 sequence, 2 pattern), u8 pattern_id,
-u8 reserved, u16 led_bits (bit n = LED(n+1)), u16 step_index, u32 loops_done`
+u8 brightness (percent + 1; 0 from firmware that cannot dim), u16 led_bits (bit n = LED(n+1)), u16 step_index, u32 loops_done`
 
 ### H7_DAC_STATUS (48 B)
 `u8 version, u8 reserved[3]`, then two 20-byte channel records (channel 1 at
@@ -136,13 +136,13 @@ The board persists the config in the LaunchCore persistent store (key
 | off | type | field |
 |---|---|---|
 | 0 | u8 | version |
-| 1 | u8 | op: 0 SET, 1 PLAY_SEQUENCE, 2 PLAY_PATTERN, 3 STOP |
-| 2 | u16 | mask (SET: LEDs to change) |
-| 4 | u16 | values (SET: 1 = on) |
-| 6 | u8 | pattern_id (PLAY_PATTERN): 0 chase, 1 blink all, 2 RGB cycle, 3 heartbeat, 4 binary counter |
+| 1 | u8 | op: 0 SET, 1 PLAY_SEQUENCE, 2 PLAY_PATTERN, 3 STOP, 4 BRIGHTNESS (everything the LEDs show; playback goes on; fading patterns peak at it; 100 after a reset), 5 COLOUR (bytes 4, 5, 6 = level 0..255 of the red, green and blue LEDs in the mask) |
+| 2 | u16 | mask (SET, COLOUR: LEDs to change) |
+| 4 | u16 | values (SET: 1 = on; BRIGHTNESS: 0..100 percent) |
+| 6 | u8 | pattern_id (PLAY_PATTERN): 0 chase, 1 blink all, 2 RGB cycle, 3 heartbeat, 4 binary counter, 5 breathe (7 colours, one fade up and down per step), 6 unicorn vomit (drifts round the colour wheel, 6 steps per turn) |
 | 7 | u8 | repeat (0 = forever) |
 | 8 | u16 | step_count (PLAY_SEQUENCE) |
-| 10 | u16 | period_ms (PLAY_PATTERN step period; 0 = default 200) |
+| 10 | u16 | period_ms (PLAY_PATTERN step period; 0 = default: 200, or 2000 for patterns 5 and 6) |
 | 12 | {u16 led_bits, u16 duration_ms}[step_count] | steps |
 
 LED map:
@@ -179,7 +179,7 @@ persists them, and answers with H7_CONFIG.
 ### H7_SYSTEM_COMMAND (16 B)
 `u8 version, u8 op, u8 reserved[14]`. Ops:
 - 1 reboot
-- 2 reboot into bootloader recovery (USART2)
+- 2 reboot into bootloader recovery
 - 3 send status now
 - 4 send config now
 - 5 restore default config
@@ -196,15 +196,19 @@ Requests:
 | op | payload | meaning |
 |---|---|---|
 | 0x05 STATUS | — | query slots/versions |
-| 0x01 BEGIN | `u32 total_len, u8 kind` | kind 0 = application image (`.launchcore.img` linked for the inactive slot), 1 = LaunchCore bundle (bootloader update, `.lcbundle`) |
+| 0x01 BEGIN | `u32 total_len, u8 kind` | kind 0 = application image (`.launchcore.img` linked for the inactive slot), 1 = LaunchCore bundle (`.lcbundle`): a bootloader, or a bootloader and an application for the inactive slot |
 | 0x02 CHUNK | `u32 offset, data[1..448]` | offset == expected_offset, multiple of 32; data length multiple of 32 except the final chunk |
 | 0x03 FINISH | — | validate and arm; the board resets ~500 ms after an OK response |
 | 0x04 ABORT | — | abandon |
 
 Response (32 B):
 `u8 op|0x80, u8 status, u16 reserved, u32 expected_offset, u32 max_chunk,
-u8 active_slot, u8 target_slot, u16 reserved, u32 target_slot_base,
+u8 active_slot, u8 target_slot, u8 bootloader_copies, u8 reserved, u32 target_slot_base,
 u32 active_app_version, u32 bootloader_version, u32 reserved`
+
+`bootloader_copies`: 0 = one bootloader in sector 0 and no first stage (it
+cannot take a bootloader of version 5 or newer over USB), 1 = copy A runs,
+2 = copy B runs, +4 while that copy is on trial.
 
 Status codes:
 - 0 ok
@@ -233,8 +237,17 @@ unconfirmed trial and OTA BEGIN/STATUS report no target slot (`target_slot`
 0xFF; BEGIN answers bad state), because the other slot holds the confirmed
 fallback. Three unconfirmed boots roll back to the previous slot.
 
-A bootloader update is a LaunchCore bundle carrying only a bootloader. It is
-staged in internal flash and applied by the running bootloader on the next
+A combined bundle carries a bootloader and an application for the inactive
+slot. The board takes it apart while it arrives: the application goes to the
+slot, the bootloader to the staging area in internal flash. FINISH checks both
+and arms them together, so a damaged part stops the whole update. After the
+reset the bootloader updates itself, resets, and starts the new application on
+trial. If the bootloader in the bundle is not newer, only the application is
+installed. The host builds the bundle from the `.seds` package for the slot the board
+asks for. Firmware from before this answers BEGIN with status 4: install the
+application first.
+
+The bootloader part is staged in internal flash and applied by the running bootloader on the next
 reset, from RAM. It requires `bootloader_version` greater than the running
 bootloader's. A signing bootloader also requires an Ed25519 signature (over
 the bootloader's SHA-256, version and size) by a key in its table, checked
@@ -242,9 +255,11 @@ before anything is erased; a no-sign bench bootloader accepts an unsigned
 bundle (signature size 0). See [flight-keys.md](flight-keys.md). A power loss
 while the bootloader rewrites itself needs an ST-Link to recover.
 
-## 5. Bootloader recovery (SWD, or USART2 at 115200 8N1)
+## 5. Bootloader recovery (SWD, USB, or USART2 at 115200 8N1)
 
-The bootloader listens on both and answers on the one the request came from.
+The bootloader listens on all of them and answers on the one the request came from.
+USB (J12, a serial port with ID 1209:0002, `Bootloader/usb_serial.c`) is only
+there while the bootloader waits in recovery, not in the 300 ms after a reset.
 Over SWD the bytes pass through two rings in DTCM at 0x2001E000 (SEGGER RTT
 layout, `Bootloader/swd_link.h`), which the host (`tools/swd_link.py`) reads and
 writes through OpenOCD while the CPU runs. The bootloader removes them before it

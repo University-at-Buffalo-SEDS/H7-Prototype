@@ -91,8 +91,8 @@ class FlashOrchestration(unittest.TestCase):
         self.assertIn("--erase-persist", cmd)
         self.assertEqual(profile["erase_sectors"], [1, 2])
         self.assertEqual(profile["persist_sectors"], [3, 4])
-        self.assertEqual(profile["programmer"]["connect"], "port=SWD")
-        self.assertTrue(profile["bootloader"]["file"].endswith("/build/Debug/" + build.BOOTLOADER_BIN))
+        self.assertEqual(profile["programmer"]["connect"], build.SWD_CONNECT)
+        self.assertTrue(profile["bootloader"]["file"].endswith("/build/Debug/" + build.BOOTLOADER_HEX))
 
     def test_bootloader_stage_stops_with_hint(self):
         for mode, flag in (((), ""), (("--release",), " --release"), (("--flight",), " --flight")):
@@ -118,6 +118,14 @@ class FlashOrchestration(unittest.TestCase):
         self.assertIn("reset the board by hand", out)
         cmd, _, _ = self.run_flash("--stage", "app", "--manual-reset")
         self.assertIn("--manual-reset", cmd)
+
+    def test_app_over_the_bootloaders_usb_port(self):
+        cmd, _, _ = self.run_flash("--stage", "app", "--link", "usb")
+        self.assertTrue(cmd[1].endswith("flash_usb.py"))
+        self.assertEqual(cmd[2], "/lc/tools")
+        self.assertIsNone(self.arg(cmd, "--port"))
+        with self.assertRaisesRegex(build.FriendlyError, "leave --port out"):
+            self.run_flash("--stage", "app", "--link", "usb", "--port", "/dev/ttyACM0")
 
     def test_provisioning(self):
         cmd, _, _ = self.run_flash("--flight", "--encryption", "--provision-e2e", "e2e-h7-001")
@@ -161,18 +169,18 @@ class OtaAndPackage(unittest.TestCase):
             self.assertEqual(self.do_ota(*mode), [["/ui/h7-ui", "ota", "--port", "/dev/ttyACM1", str(package)]])
 
     def test_ota_encrypt_and_key_file(self):
-        package = self.root / "pkg.h7fw"
+        package = self.root / "pkg.seds"
         package.write_bytes(b"PK")
         key = self.root / "e2e.key"
         key.write_text("x")
-        self.assertEqual(self.do_ota(str(package), "--encrypt", "--key-file", str(key)),
-                         [["/ui/h7-ui", "ota", "--port", "/dev/ttyACM1", str(package), "--encrypt",
-                           "--key-file", str(key)]])
+        self.assertEqual(self.do_ota(str(package), "--key-file", str(key)),
+                         [["/ui/h7-ui", "ota", "--port", "/dev/ttyACM1", str(package), "--key-file", str(key)]])
+        self.assertEqual(self.do_ota(str(package), "--no-encrypt")[0][-1], "--no-encrypt")
         with self.assertRaisesRegex(build.FriendlyError, "does not exist"):
             self.do_ota(str(package), "--key-file", str(self.root / "missing.key"))
 
     def test_ota_bootloader_bundle(self):
-        package = self.root / "pkg.h7fw"
+        package = self.root / "pkg.seds"
         package.write_bytes(b"PK")
         self.assertEqual(self.do_ota(str(package), "--bootloader"),
                          [["/ui/h7-ui", "ota", "--port", "/dev/ttyACM1", str(package), "--bootloader"]])
@@ -308,7 +316,7 @@ class SlotBases(unittest.TestCase):
             with zipfile.ZipFile(bdir / build.PACKAGE) as archive:
                 manifest = json.loads(archive.read("manifest.json"))
             self.assertEqual(manifest["slot_base"], {"A": "0x90040000", "B": "0x91040000"})
-            self.assertLessEqual((bdir / build.BOOTLOADER_BIN).stat().st_size, 0x20000)
+            self.assertLessEqual((bdir / build.BOOTLOADER_BIN).stat().st_size, 0x20000 - 320)
             # Signing builds: every artifact verifies with the build's trusted keys.
             tool = build.launchcore_dir(bdir) / "tools" / "launchcore_sign.py"
             if build.cache_value(bdir, "H7_SIGNING") == "ON" and tool.is_file():

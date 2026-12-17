@@ -16,6 +16,7 @@ static void march(hwt_fault_t *f, uintptr_t base, uint32_t bytes)
 {
     volatile uint32_t *const w = (volatile uint32_t *)base;
     const uint32_t n = bytes / 4u;
+    f->checked += 2u * n;
     for (uint32_t i = 0; i < n; ++i) w[i] = hwt_pattern((uint32_t)base + 4u * i);
     __DSB();
     for (uint32_t i = 0; i < n; ++i) {
@@ -106,18 +107,21 @@ static bool test_crypto(bool report)
     return crc_good && hash_good && cryp_good;
 }
 
-static void test_rng(void)
+bool hwt_random(uint32_t *value)
 {
-
     RCC_OscInitTypeDef osc = {0};
     osc.OscillatorType = RCC_OSCILLATORTYPE_HSI48;
     osc.HSI48State = RCC_HSI48_ON;
-    uint32_t a = 0, b = 0;
-    const bool hsi48 = HAL_RCC_OscConfig(&osc) == HAL_OK;
+    if (HAL_RCC_OscConfig(&osc) != HAL_OK) return false;
     MX_RNG_Init();
-    const bool rng_ok = hsi48 && HAL_RNG_GenerateRandomNumber(&hrng, &a) == HAL_OK &&
-                        HAL_RNG_GenerateRandomNumber(&hrng, &b) == HAL_OK;
-    hwt_check(hwt_mx_ok() && rng_ok && a != b, "RNG: 0x%08lX, 0x%08lX", (unsigned long)a, (unsigned long)b);
+    return hwt_mx_ok() && HAL_RNG_GenerateRandomNumber(&hrng, value) == HAL_OK;
+}
+
+static void test_rng(void)
+{
+    uint32_t a = 0, b = 0;
+    const bool ok = hwt_random(&a) && hwt_random(&b);
+    hwt_check(ok && a != b, "RNG: 0x%08lX, 0x%08lX", (unsigned long)a, (unsigned long)b);
 }
 
 /* This image, read from internal flash past the caches. */

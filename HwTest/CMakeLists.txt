@@ -54,7 +54,7 @@ add_library(h7_hal OBJECT ${_hal} ${_core}
     "${LC}/bootloader/drivers/stm32h7/stm32h7_clock.c")
 add_executable(${CMAKE_PROJECT_NAME}
     Src/main.c Src/hwt_pure.c Src/leds.c Src/test_h7.c Src/test_memory.c Src/test_analog.c Src/test_io.c
-    "${ROOT}/Bootloader/swd_link.c" "${ROOT}/startup_stm32h735xx.s")
+    "${ROOT}/Bootloader/memory_bus.c" "${ROOT}/Bootloader/swd_link.c" "${ROOT}/startup_stm32h735xx.s")
 target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE h7_hal)
 foreach(_t IN ITEMS h7_hal ${CMAKE_PROJECT_NAME})
     target_include_directories(${_t} PRIVATE

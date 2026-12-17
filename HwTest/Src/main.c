@@ -140,6 +140,14 @@ void hwt_info(const char *fmt, ...)
     va_end(ap);
 }
 
+void hwt_warn(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vprint("  warn  ", fmt, ap);
+    va_end(ap);
+}
+
 void hwt_skip(const char *fmt, ...)
 {
     va_list ap;
@@ -168,7 +176,7 @@ void hwt_fault_details(const hwt_fault_t *f, bool bus8)
 
 bool hwt_check_faults(const hwt_fault_t *f, bool bus8, const char *what)
 {
-    const bool ok = hwt_check(f->errors == 0u, "%s: %lu bad words", what, (unsigned long)f->errors);
+    const bool ok = hwt_check(f->errors == 0u, "%s: " HWT_WORDS_FMT, what, HWT_WORDS(f));
     hwt_fault_details(f, bus8);
     return ok;
 }
@@ -395,7 +403,6 @@ int main(void)
     SCB_EnableDCache();
     HAL_Init();
     MX_GPIO_Init();
-    HAL_NVIC_DisableIRQ(EXTI15_10_IRQn); /* HyperFlash INT#: polled by the flash test */
     /* D2 red as soon as code runs, before anything that can fail. */
     HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_SET);
 
@@ -423,7 +430,7 @@ int main(void)
         hwt_printf("\r\nHWTEST RESUME: test '%s' hung and the watchdog reset the board\r\n", s_tests[first - 1u].name);
         if (khz != 0u) hwt_info("it was trying " HWT_MHZ_FMT, HWT_MHZ(khz));
         if (headroom != 0u)
-            hwt_info("that is faster than the firmware runs it, so this is its limit and not a fault; "
+            hwt_info("the firmware can run it slower, so this is its limit and not a fault; "
                      "the steps after it were not run");
         report_set(g_hwtest_report.current, headroom != 0u ? (uint8_t)headroom : (uint8_t)HWT_HUNG);
         hwt_sweep_step(0u, false);
@@ -469,8 +476,8 @@ int main(void)
     const bool failed = v[0] == 'F';
 #if HWTEST_LEDS
     /* A failure must stay visible; otherwise keep showing the LEDs off. */
-    hwt_leds_mode(failed ? HWT_LED_FAIL : HWT_LED_RGB_BREATH);
-    if (!failed) hwt_printf("LEDs: all three breathe red, green, blue, white. Check that they match.\r\n");
+    hwt_leds_mode(failed ? HWT_LED_FAIL : HWT_LED_UNICORN);
+    if (!failed) hwt_printf("LEDs: all three cycle through the colours. Check that they match.\r\n");
 #else
     hwt_leds_mode(failed ? HWT_LED_FAIL : v[0] == 'P' ? HWT_LED_PASS : HWT_LED_INCOMPLETE);
 #endif

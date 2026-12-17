@@ -8,8 +8,8 @@ use h7_ui::codec::*;
 use h7_ui::framing::{Deframer, LinkFrame, encode_frame};
 use h7_ui::ota::{FakeOtaBoard, OTA_PORT, OP_FINISH, RESPONSE_FLAG};
 use h7_ui::schema;
-use h7_ui::session::{LinkConfig, Transport, make_router, side_options};
-use sedsnet::router::{EndpointHandler, P2pStreamEventKind};
+use h7_ui::session::{LinkConfig, Transport, make_router};
+use sedsnet::router::{EndpointHandler, P2pStreamEventKind, RouterSideOptions};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,6 +28,18 @@ pub struct BoardState {
     pub ota_requests: u32,
 }
 
+
+/// The side the firmware opens with `seds_router_add_side_packed_small_packets`
+/// (`PackedSideMode::SmallPackets`). Written out here, not taken from
+/// `session::side_options`, so a UI that cannot read it fails the tests.
+pub fn firmware_side_options() -> RouterSideOptions {
+    RouterSideOptions {
+        reliable_enabled: true,
+        header_template_enabled: true,
+        max_frame_bytes: 2048,
+        ..RouterSideOptions::default()
+    }
+}
 
 pub type Shared = Arc<Mutex<BoardState>>;
 
@@ -89,7 +101,7 @@ pub fn spawn(mut transport: impl Transport + 'static, link: LinkConfig, state: S
                 ob.lock().unwrap().push_back(b.to_vec());
                 Ok(())
             },
-            side_options(),
+            firmware_side_options(),
         );
         let r2 = router.clone();
         let st_o = state.clone();

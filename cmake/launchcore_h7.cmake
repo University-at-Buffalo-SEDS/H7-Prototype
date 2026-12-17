@@ -5,6 +5,10 @@ include("${CMAKE_SOURCE_DIR}/cmake/launchcore_strict_api.cmake")
 launchcore_require_strict_api("${LC}")
 
 set(H7_LC_TEMPLATE "${LC}/bootloader/bsp/templates/stm32h7_external_basic")
+if(NOT EXISTS "${LC}/bootloader/include/launchcore/first_stage.h")
+    message(FATAL_ERROR "This firmware needs a LaunchCore with launchcore/first_stage.h, 3.1.0 or newer: "
+        "update GIT_TAG in cmake/launchcore_fetch.cmake, or use ./build.py build --launchcore <checkout>")
+endif()
 set(H7_LC_DRIVERS "${LC}/bootloader/drivers")
 include("${LC}/cmake/launchcore_crypto.cmake")
 include("${LC}/cmake/launchcore_stm32.cmake")
@@ -71,6 +75,7 @@ target_sources(h7_app PRIVATE
     "${LC}/bootloader/src/persist.c"
     "${LC}/bootloader/src/image_validate.c"
     "${LC}/bootloader/src/bundle.c"
+    "${LC}/bootloader/src/bootloader_copies.c"
     "${LC}/bootloader/src/storage.c"
     "${LC}/bootloader/src/storage_route.c"
     "${LAUNCHCORE_SHA256_STM32_HAL_SOURCE}"
@@ -114,6 +119,10 @@ launchcore_generate_slot_linker_scripts(
     DATA_REGION AXI STACK_REGION DTCM
     ITCM_REGION ITCM ITCM_RESERVE 0x100 DTCM_REGION DTCM
     DMA_REGION SRAM12 EXT_RAM_REGION HYPERRAM
+    # Fast functions (LaunchCore docs/fast_functions.md). memcpy fills the
+    # capture ring in the ADC interrupt; it comes from SEDSnet's Rust runtime.
+    # No FLASH_CODE_REGION: internal flash is full (Bootloader/board_config.h).
+    FAST_OBJECTS "*libsedsnet.a:compiler_builtins*"
     BOOT_INFO_REGION DTCM
     HEAP_SIZE 0 STACK_SIZE 0x4000
     SECTIONS_INCLUDE "${CMAKE_SOURCE_DIR}/cmake/linker/h7_extra_sections.ld"
@@ -138,9 +147,9 @@ endforeach()
 # ---------------------------------------------------------------- bootloader
 # LaunchCore core + the stm32h7_external_basic template (platform, storage
 # routing, HyperRAM bring-up) + the STM32H7/HyperBus drivers. The board adds
-# only Bootloader/board_port.c (clock, OCTOSPI init, LCRP over SWD and USART2).
+# only Bootloader/board_port.c (clock, OCTOSPI init, LCRP over SWD, USART2 and USB).
 set(H7_BOOTLOADER ${CMAKE_PROJECT_NAME}Bootloader)
-set(_lc_core app_install boot_info boot_select bootloader_update bundle delta image_validate
+set(_lc_core app_install boot_info boot_select bootloader_copies bootloader_update bundle delta image_validate
     metadata persist recovery recovery_install recovery_lcrp storage storage_route main boot_jump
     signing_policy signing_auth provision provision_install)
 list(TRANSFORM _lc_core PREPEND "${LC}/bootloader/src/")
@@ -159,13 +168,14 @@ add_executable(${H7_BOOTLOADER}
     "${H7_LC_DRIVERS}/stm32h7/hyperbus_stm32h7.c"
     "${H7_LC_DRIVERS}/stm32h7/stm32h7_flash_storage.c"
     "${H7_LC_DRIVERS}/stm32h7/stm32h7_flash_hw.c"
-    "${H7_LC_DRIVERS}/stm32h7/stm32h7_selfupdate.c"
     "${H7_LC_DRIVERS}/stm32h7/stm32h7_clock.c"
-    "${H7_LC_DRIVERS}/common/selfupdate.c"
     "${H7_LC_DRIVERS}/cortex_m/dwt_tick.c"
     "${H7_LC_DRIVERS}/cortex_m/cortex_m7_cache.c"
     "${CMAKE_SOURCE_DIR}/Bootloader/board_port.c"
+    "${CMAKE_SOURCE_DIR}/Bootloader/memory_bus.c"
     "${CMAKE_SOURCE_DIR}/Bootloader/swd_link.c"
+    "${CMAKE_SOURCE_DIR}/Bootloader/usb_serial.c"
+    "${CMAKE_SOURCE_DIR}/Core/Src/usb_otg.c"
     "${CMAKE_SOURCE_DIR}/Core/Src/octospi.c"
     "${CMAKE_SOURCE_DIR}/Core/Src/system_stm32h7xx.c"
     "${CMAKE_SOURCE_DIR}/startup_stm32h735xx.s"
@@ -179,7 +189,10 @@ add_executable(${H7_BOOTLOADER}
     "${_hal}/stm32h7xx_hal_ospi.c"
     "${_hal}/stm32h7xx_hal_hash.c"
     "${_hal}/stm32h7xx_hal_hash_ex.c"
-    "${_hal}/stm32h7xx_hal_mdma.c")
+    "${_hal}/stm32h7xx_hal_mdma.c"
+    "${_hal}/stm32h7xx_hal_pcd.c"
+    "${_hal}/stm32h7xx_hal_pcd_ex.c"
+    "${_hal}/stm32h7xx_ll_usb.c")
 if(H7_SIGNING)
     # Monocypher backend (~11 KiB, milliseconds per check): the 128 KiB
     # bootloader sector has room.
@@ -202,24 +215,22 @@ target_compile_definitions(${H7_BOOTLOADER} PRIVATE ${H7_LC_DEFINITIONS}
     H7_IS_BOOTLOADER=1)
 target_compile_options(${H7_BOOTLOADER} PRIVATE -Os)
 target_link_options(${H7_BOOTLOADER} PRIVATE
-    -T "${H7_LC_TEMPLATE}/linker_bootloader.ld"
+    -T "${H7_LC_TEMPLATE}/linker_bootloader_ram.ld"
     "-Wl,-Map=${H7_BOOTLOADER}.map")
-set_property(TARGET ${H7_BOOTLOADER} APPEND PROPERTY LINK_DEPENDS "${H7_LC_TEMPLATE}/linker_bootloader.ld")
+set_property(TARGET ${H7_BOOTLOADER} APPEND PROPERTY LINK_DEPENDS "${H7_LC_TEMPLATE}/linker_bootloader_ram.ld")
 target_link_libraries(${H7_BOOTLOADER} m)
-# The single-bank self-update erases sector 0 and keeps running from RAM
-# (.RamFunc, placed in .data): nothing there may branch to or load an address
-# in internal flash. Its op table is a RAM static filled before the erase, so
-# the indirect calls through it are allowed.
-launchcore_check_section_isolation(${H7_BOOTLOADER}
-    SECTIONS .data
-    FORBID 0x08000000-0x080FFFFF
-    ALLOW_REGISTER_BRANCHES
-    REQUIRE_SYMBOLS launchcore_selfupdate_commit)
+# The first stage in sector 0: never updated, so nothing here may change once
+# boards carry it (Bootloader/board_launchcore_config.h has the same numbers).
+set(H7_FIRST_STAGE ${CMAKE_PROJECT_NAME}FirstStage)
+launchcore_add_first_stage(${H7_FIRST_STAGE}
+    COPY_A ${BOARD_BOOTLOADER_COPY_A_BASE} COPY_B ${BOARD_BOOTLOADER_COPY_B_BASE}
+    COPY_SIZE ${BOARD_BOOTLOADER_STAGING_SIZE}
+    RAM_BASE 0x24000000 HANDOFF 0x20000080 STACK 0x20001000)
 
 # ---------------------------------------------------------------- artifacts
 set(_bootloader_bin "${CMAKE_BINARY_DIR}/${H7_BOOTLOADER}.bin")
 set(_bundle "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.bootloader.lcbundle")
-set(_package "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.h7fw")
+set(_package "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.seds")
 add_custom_command(TARGET ${H7_BOOTLOADER} POST_BUILD
     COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${H7_BOOTLOADER}> "${_bootloader_bin}"
     VERBATIM)
@@ -259,6 +270,7 @@ add_custom_command(OUTPUT "${_bundle}"
     VERBATIM)
 
 set(_package_inputs ${CMAKE_PROJECT_NAME} ${H7_APP_SLOT_B} "${_bundle}")
+set(_bootloader_hex_inputs "${_bundle}")
 if(H7_SIGNING)
     # One passphrase prompt (or the OS password store) for both images and the
     # bundle; then every signature is checked against the trusted public keys.
@@ -278,6 +290,7 @@ if(H7_SIGNING)
         USES_TERMINAL
         VERBATIM)
     list(APPEND _package_inputs "${_signed_stamp}")
+    list(APPEND _bootloader_hex_inputs "${_signed_stamp}")
 endif()
 add_custom_command(OUTPUT "${_package}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/mkpackage.py"
@@ -287,4 +300,13 @@ add_custom_command(OUTPUT "${_package}"
             --output "${_package}"
     DEPENDS ${_package_inputs} "${CMAKE_SOURCE_DIR}/tools/mkpackage.py"
     VERBATIM)
-add_custom_target(h7-package ALL DEPENDS "${_package}")
+# For SWD: the first stage and the bootloader in both copies.
+set(_bootloader_hex "${CMAKE_BINARY_DIR}/${H7_BOOTLOADER}.hex")
+add_custom_command(OUTPUT "${_bootloader_hex}"
+    COMMAND "${Python3_EXECUTABLE}" "${LC}/tools/mkbootfactory.py"
+            --first-stage "$<TARGET_FILE_DIR:${H7_FIRST_STAGE}>/${H7_FIRST_STAGE}.bin" --bundle "${_bundle}"
+            --copy ${BOARD_BOOTLOADER_COPY_A_BASE} --copy ${BOARD_BOOTLOADER_COPY_B_BASE}
+            --copy-size ${BOARD_BOOTLOADER_STAGING_SIZE} --output "${_bootloader_hex}"
+    DEPENDS ${H7_FIRST_STAGE} ${_bootloader_hex_inputs} "${LC}/tools/mkbootfactory.py"
+    VERBATIM)
+add_custom_target(h7-package ALL DEPENDS "${_package}" "${_bootloader_hex}")

@@ -1,7 +1,9 @@
 #include "h7_boot_info.h"
 
 #include "launchcore/boot_info.h"
+#include "launchcore/bootloader_copies.h"
 #include "launchcore/config.h"
+#include "launchcore/image.h"
 
 static launchcore_boot_info_t s_info;
 static bool s_read;
@@ -47,6 +49,12 @@ uint32_t h7_boot_bootloader_version(void)
     return i ? i->bootloader_version : 0u;
 }
 
+uint8_t h7_boot_bootloader_copies(void)
+{
+    const launchcore_bootloader_copies_t c = launchcore_bootloader_copies_from_boot_info();
+    return c.running < 0 ? 0u : (uint8_t)(1 + c.running + (c.trial ? 4 : 0));
+}
+
 bool h7_boot_hyperbus_facts(launchcore_hyperbus_boot_facts_t *out)
 {
     const launchcore_boot_info_t *i = info();
@@ -59,6 +67,10 @@ bool h7_boot_hyperbus_facts(launchcore_hyperbus_boot_facts_t *out)
 bool launchcore_xip_external_ram_ready(void)
 {
     launchcore_boot_info_t i;
+    /* The CRC code keeps its "unit tested" state in .bss, which still holds
+     * whatever was in RAM: with a value it does not know it loops forever.
+     * The self-test sets that state. */
+    (void)launchcore_crc32_self_test();
     return launchcore_boot_info_read(&i) == LAUNCHCORE_BOOT_INFO_OK &&
            (i.ext_mem_flags & LAUNCHCORE_BOOT_INFO_EXT_RAM_OK) != 0u;
 }

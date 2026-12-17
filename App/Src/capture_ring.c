@@ -3,11 +3,14 @@
 
 #include <string.h>
 
+#include "launchcore/fast.h"
+
 /* Data must be visible before the count that publishes it (and a consumer's
  * reads must be complete before it releases space). DMB on Cortex-M7. */
 #define RING_BARRIER() __sync_synchronize()
 
-static uint32_t pos_add(const capture_ring_t *r, uint32_t pos, uint32_t n)
+/* Both are part of capture_ring_write(), which runs in the ADC interrupt. */
+LAUNCHCORE_FAST_INLINE uint32_t pos_add(const capture_ring_t *r, uint32_t pos, uint32_t n)
 {
     /* n may exceed size (lapped lossy cursor); pos < size. */
     uint64_t p = (uint64_t)pos + (uint64_t)(n % r->size);
@@ -15,7 +18,7 @@ static uint32_t pos_add(const capture_ring_t *r, uint32_t pos, uint32_t n)
     return (uint32_t)p;
 }
 
-static void copy_in(capture_ring_t *r, uint32_t pos, const uint8_t *src, uint32_t n)
+LAUNCHCORE_FAST_INLINE void copy_in(capture_ring_t *r, uint32_t pos, const uint8_t *src, uint32_t n)
 {
     uint32_t first = r->size - pos;
     if (first > n) first = n;
@@ -47,7 +50,7 @@ bool capture_ring_init(capture_ring_t *r, uint8_t *base, uint32_t region_bytes, 
     return true;
 }
 
-uint32_t capture_ring_write(capture_ring_t *r, const void *src, uint32_t n_frames)
+LAUNCHCORE_FAST uint32_t capture_ring_write(capture_ring_t *r, const void *src, uint32_t n_frames)
 {
     if (r->size == 0u || n_frames == 0u) return 0u;
     uint32_t want = n_frames;

@@ -24,6 +24,14 @@
 #define LAUNCHCORE_BOOT_INFO_PLATFORM_HOOK 1
 #define LAUNCHCORE_BOOT_INFO_ADDR 0x20000000u
 
+/* Two bootloader copies behind a first stage. The hand-off lies in DTCM behind
+ * the boot-info block; the bootloader runs from AXI SRAM
+ * (linker_bootloader_ram.ld). cmake/launchcore_h7.cmake gives the first stage
+ * the same numbers. FROZEN: the first stage is never updated. */
+#define LAUNCHCORE_BOOTLOADER_COPIES 1
+#define LAUNCHCORE_FIRST_STAGE_HANDOFF 0x20000080u
+#define LAUNCHCORE_BOOTLOADER_RAM_BASE 0x24000000u
+
 /* board_data tag the stm32h7_external_basic template uses for the HyperBus
  * probe results (launchcore_hyperbus_boot_facts_t), "H7HB". */
 #define H7_BOOT_INFO_HYPERBUS_TAG 0x42483748u

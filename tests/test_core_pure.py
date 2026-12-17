@@ -14,6 +14,7 @@ CC = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
 def build(harness, sources):
     out = os.path.join(tempfile.mkdtemp(), "h")
     cmd = [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-I", os.path.join(ROOT, "App/Inc"),
+           "-I", os.path.join(ROOT, "tests/launchcore_stub"),
            os.path.join(ROOT, "tests/native", harness)] + [os.path.join(ROOT, s) for s in sources] + ["-lm", "-o", out]
     subprocess.run(cmd, check=True)
     return out

@@ -20,6 +20,7 @@
  *   The SD logger runs in the CubeMX FileX thread (sd_logger.c) and is the
  *   ring's gating cursor when the capture has the SD flag. */
 #include "capture.h"
+#include "launchcore/fast.h"
 
 #include <math.h>
 #include <string.h>
@@ -161,7 +162,7 @@ static uint32_t ring_region_bytes(void)
 /* ------------------------------------------------------------------------ */
 /* DMA interrupt side                                                         */
 
-static void process_half(const uint16_t *buf, uint32_t frames)
+LAUNCHCORE_FAST static void process_half(const uint16_t *buf, uint32_t frames)
 {
     if (frames == 0u) return;
     const uint16_t *last = &buf[(frames - 1u) * ADC_SCAN_CHANNELS];

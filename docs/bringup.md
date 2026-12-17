@@ -31,6 +31,9 @@ Conventions:
   own probe, see [hardware-tests.md](hardware-tests.md)): flashing and the
   hardware tests use SWD only, with OpenOCD 0.12 or newer. With a serial port on
   USART2, `--link uart` uses that instead.
+- Once this bootloader is installed, `./build.py flash --stage app --link usb`
+  sends the application over J12 without an ST-Link. A running application is
+  asked to reboot into recovery; one that hangs needs the ST-Link.
 - Device paths are Linux ones: `/dev/ttyACM0` for an ST-Link V3 VCP (wired to
   the board's USART2 header P5/P6, PD5/PD6), and `/dev/ttyACM1` for the
   board's own USB CDC port. On macOS they are `/dev/cu.usbmodem…`.
@@ -55,7 +58,7 @@ Conventions:
 ## 0. Before power: tools, builds, option bytes
 
 1. Run `./build.py test`. Expect `OK` and `[OK] All tests passed.`
-2. Run `./build.py build`, then `./build.py build --release --encryption`.
+2. Run `./build.py build`, then `./build.py build --release`.
    Both must finish with all eight artifacts listed as `[OK]`.
 3. Run `./build.py symbols`. Every row must be `[OK]`, none `not found`.
 4. Plug in the ST-Link and power the board from the bench supply: 6 V on J13,
@@ -120,7 +123,9 @@ recovery and keeps running. Its variables can be read live.
 | Core clock | `SystemCoreClock` | `0x1EFE9200` (520000000) | Same as the clock init row |
 | Supply mode | `-r32 0x5802480C 4` (PWR_CR3) | bit 2 SMPSEN = 1, bit 1 LDOEN = 0 | The schematic wires direct SMPS (VLXSMPS → L1 → VFBSMPS/VCAP/VDDLDO). A wrong supply setting locks the part until a power cycle. Recover by connecting under reset: `CLI -c port=SWD mode=UR reset=HWrst`. |
 | Clock source | `-r32 0x58024410 4` (RCC_CFGR) | bits [5:3] SWS = 3 (PLL1) | Same as the clock init row |
-| HyperFlash probe | read `g_hb_flash` (56 B), then `./build.py decode hbflash <file>` | `probed 1`, `id {0x0034, 0x006A, 0x001A}`, `id_ok True` | `cmd_lo_index` / `variable_latency` show which of the four probe combinations worked. If none worked: FLASH_RESET# (PF14) must be high; the HyperBus clock must be 52 MHz (OCTOSPI1 prescaler 5 on the 260 MHz HCLK); the flash defaults to 16 latency clocks (CFR1 MEMLAT = 1011b). |
+| HyperFlash start | `g_h7_flash_state` (u32) | `0` | 1: no answer in SPI mode (part that starts in HyperBus mode, or dead). 2: did not switch to HyperBus. 3 / 4: DS (PC5) shorted to GND / 3V3D; the flash is then not accessed. `./build.py hwtest --flash --run` says more. |
+| HyperFlash probe | read `g_hb_flash` (56 B), then `./build.py decode hbflash <file>` | `probed 1`, `id {0x0034, 0x006A, 0x001A}`, `id_ok True` | `cmd_lo_index` / `variable_latency` show which of the four probe combinations worked. If none worked: FLASH_RESET# (PF14) must be high; the HyperBus clock must start at 52 MHz (OCTOSPI1 prescaler 5 on the 260 MHz HCLK); the flash defaults to 16 latency clocks (CFR1 MEMLAT = 1011b). |
+| Memory clocks | `g_h7_flash_khz`, `g_h7_ram_khz` (u32) | `86666` each | `52000`: the fast clock did not pass its trial (or the flash is blank). It works, only slower. `./build.py hwtest --ram --flash --run` shows at which clock errors start. |
 | HyperRAM | read `g_hb_ram` (8 B), then `./build.py decode hbram <file>` | `ok 1`, `cr0 0x8F1F` (6-clock fixed latency, memory test passed) | RAM_RESET# (PD13); OCTOSPI2 pins; then the CR0 latency. The part is IS66WVH64M8DBLL-166B1LI (schematic), which matches the template's `HB_RAM_PARAMS_IS66WVH64M8`. To try 7 clocks (`0x8F2F`, tacc 7) you need a board-owned copy of the template's `external_ram.c` passing a custom `hb_ram_params_t`, plus `OCTOSPI2.AccessTime` in `tools/gen_ioc.py`. |
 
 The LCRP listener answers when `./build.py flash --stage app` starts (step 2).
@@ -131,7 +136,7 @@ With a serial port on USART2 it can also be checked by itself:
 ```
 
 Expected (Debug, no-sign bench bootloader): `LCRP revision 2, bootloader
-version 3, signing off (keys none), slot A 0x90040000, write align 16,
+version 4, signing off (keys none), slot A 0x90040000, write align 16,
 provisioning up to 1024 bytes, device UID <24 hex digits, zero padded>`. A
 Release or flight bootloader reports `signing on` and the team key's id.
 
@@ -158,7 +163,7 @@ linked for the wrong slot.
 
 Expected output:
 
-- `LCRP revision 2, bootloader version 3, signing off …` (the CAPS line);
+- `LCRP revision 2, bootloader version 5, signing off …` (the CAPS line);
 - `stage 2: H7-Prototype.slotA.launchcore.img v1.0.0, <n> bytes, UNSIGNED …`
   and a warning that a no-sign bench bootloader checks no signatures;
 - a progress bar. Over USART2 it runs at about 11 KiB/s, so the Debug image
@@ -172,7 +177,8 @@ With `--provision-e2e <secret>` the tool also stores a provisioning record
 [flight-keys.md](flight-keys.md).
 - `[OK] Application installed in slot A; the board is booting it.`
 
-The board then boots the app: the LEDs go off and USB enumerates as "H7
+The board then boots the app: the breathing blue LED
+stops, all three LEDs turn green and USB enumerates as "H7
 Prototype" (`h7-ui ports` shows it with `*`).
 
 If something fails:
@@ -199,7 +205,7 @@ before it jumps. The app reads it once (`App/Src/h7_boot_info.c`).
 
 | Check | How | Expected | If it fails, look at |
 |---|---|---|---|
-| Block valid | `CLI -c port=SWD mode=HOTPLUG -r32 0x20000000 0x60 > bi.txt`, then `./build.py decode bootinfo bi.txt` | `magic_ok True`, `crc_ok True`, `version 1.0`, `bootloader_version 3` | A debugger that loaded the app directly, without the bootloader, leaves no block. The app then runs without HyperRAM (32 KiB fallback heap) and without the XIP writer. |
+| Block valid | `CLI -c port=SWD mode=HOTPLUG -r32 0x20000000 0x60 > bi.txt`, then `./build.py decode bootinfo bi.txt` | `magic_ok True`, `crc_ok True`, `version 1.0`, `bootloader_version 5` | A debugger that loaded the app directly, without the bootloader, leaves no block. The app then runs without HyperRAM (32 KiB fallback heap) and without the XIP writer. |
 | `h7_boot_info_valid()` | Same block. In GDB (watchdog frozen): `p h7_boot_info_valid()` | `true` | `launchcore_boot_info_read()` status: magic, CRC or version |
 | `h7_boot_hyperram_ok()` | `hyperram_ok True`; `h7-ui status --port /dev/ttyACM1`: Flags include `HyperRAM OK` | `true` | Step 1 HyperRAM row. `h7-ui status` "HyperRAM heap free" is near 0 when it failed. |
 | `h7_boot_hyperflash_ok()` | `hyperflash_ok True`; Flags include `HyperFlash OK`; `s_hyperflash_ok` = 1 | `true` | Step 1 HyperFlash row. `board_tag_ok` must be `True` (tag "H7HB"), or `hb_flash_adopt` has no probe results. |
@@ -372,112 +378,40 @@ The copy with `crc_ok: True` and the higher `sequence` is current.
 Rebuild without the test option afterwards: build.py always passes
 `-DH7_TEST_CRASH_AFTER_MS`, so a plain `./build.py build` turns it off again.
 
-## 7. (g) Bootloader self-update, last, with SWD attached
+## 7. (g) Bootloader update
 
-This is the riskiest step. The bootloader erases sector 0 and rewrites itself
-from RAM, which takes a few hundred milliseconds. A power loss in that window,
-or a bad image, leaves no bootloader, and only SWD can recover the board.
+A bootloader update goes into the copy that does not run, and starts on trial.
+Sector 0 (the first stage) is never written. The ST-Link is not needed, but keep
+it within reach the first time.
 
-**Prerequisites:**
+Run this step on a **signing** bootloader, so the signature check is part of the
+test: `./build.py flash --release`.
 
-- steps 0–6 passed;
-- the board is on the bench supply, not on USB power alone;
-- the ST-Link is attached and `CLI -c port=SWD mode=HOTPLUG` connects;
-- RDP is level 0 and there is no WRP (step 0).
+1. *The update.* Build the next version and send it:
 
-**Back up first** (read only):
+   ```sh
+   ./build.py build --release --bootloader-version 6
+   ./build.py ota --release --port /dev/ttyACM1
+   ```
 
-```sh
-CLI -c port=SWD mode=HOTPLUG -u 0x08000000 0x20000 bl-v3-backup.bin
-CLI -c port=SWD mode=HOTPLUG -u 0x08060000 0x40000 persist-backup.bin
-```
-
-Run this step on a **signing** bootloader, so the signature check is part of
-the test: `./build.py flash --release` (Release builds sign with the team key
-and ask for its passphrase once). `--caps` must say `signing on`.
-
-**Negative tests first.** Neither one erases sector 0.
-
-1. *Wrong key.* Make a throwaway key file and build a version 4 bundle with it:
+   The board resets twice: into the old bootloader, which checks the bundle, then
+   into the new one. After about 10 s the app confirms both. `h7-ui status` shows
+   `Bootloader 6`, and still does after a power cycle.
+2. *Wrong key.* Make a throwaway key and build version 7 with it:
 
    ```sh
    mkdir -p /tmp/h7-wrong
-   .venv/bin/python build/Release/_deps/sedslaunchcore-src/tools/launchcore_keys.py new --key-file /tmp/h7-wrong/wrong.lckey
-   ./build.py build --release --bootloader-version 4 --signing-key /tmp/h7-wrong/wrong.lckey --public-key /tmp/h7-wrong/wrong.pub
+   .venv/bin/python ../SEDSLauchCore/tools/launchcore_keys.py new --key-file /tmp/h7-wrong/wrong.lckey
+   ./build.py build --release --bootloader-version 7 --signing-key /tmp/h7-wrong/wrong.lckey --public-key /tmp/h7-wrong/wrong.pub
    ./build.py ota --release --port /dev/ttyACM1 --bootloader
    ```
 
-   The running bootloader checks the bundle's Ed25519 signature against *its
-   own* key table (the team key) before it erases anything. Expect: the board
-   boots the app, and `h7-ui status` still says `Bootloader 3`. The metadata
-   records a failed bootloader update with the signature reason.
-2. *Same version.* Run `./build.py build --release` (bootloader version 3,
-   the team key), then `./build.py ota --release --port /dev/ttyACM1
-   --bootloader`. Expect it to be refused, or ignored at the reset; the board
-   stays at `Bootloader 3`.
+   Expected: the app comes back and the bootloader is still version 6.
+3. *Power loss.* Send an update and switch the supply off right after the reset,
+   before the app has confirmed. The board must come back with the old version.
 
-**The update.**
-
-```sh
-./build.py build --release --bootloader-version 4
-./build.py ota --release --port /dev/ttyACM1 --bootloader
-```
-
-The build ends with `sign_release: signed the bootloader in
-H7-Prototype.bootloader.lcbundle (key id 0x…)`. The bundle is version 4,
-signed with the team key.
-
-Expected: the OTA finishes, and the board resets twice in quick succession:
-once to apply the update, once into the new bootloader. The app comes back.
-`h7-ui status` shows `Bootloader 4`, and the boot-info decode shows
-`bootloader_version 4`.
-
-Verify the flash contents:
-
-```sh
-CLI -c port=SWD mode=HOTPLUG -u 0x08000000 <size of build/Release/H7-PrototypeBootloader.bin> bl-readback.bin
-cmp bl-readback.bin build/Release/H7-PrototypeBootloader.bin
-```
-
-**Stop and report if:**
-
-- the board does not come back on USB within 30 s;
-- the bootloader version did not change;
-- `cmp` differs;
-- the LEDs and USB stay dead.
-
-**Recovery if it bricks.** The board is at RDP 0 and sector 0 is either empty
-or garbage.
-
-1. Connect under reset, and mass-erase internal flash. Option bytes are kept.
-
-   ```sh
-   CLI -c port=SWD mode=UR reset=HWrst -e all
-   ```
-
-2. Put the calibration back before the app can write defaults:
-
-   ```sh
-   CLI -c port=SWD mode=UR -w persist-backup.bin 0x08060000 -v
-   ```
-
-3. Factory flash: the bootloader over SWD (this erases only the metadata),
-   then the app over LCRP to slot A.
-
-   ```sh
-   ./build.py flash
-   ```
-
-   Or put back the exact previous bootloader with
-   `CLI -c port=SWD mode=UR -w bl-v3-backup.bin 0x08000000 -v -rst`, then
-   `./build.py flash --stage app --no-build`.
-
-4. If SWD will not connect at all: power-cycle while holding NRST low, then
-   connect with `mode=UR`. A wrong SMPS/LDO setting from a bad bootloader
-   needs a full power cycle.
-
-HyperFlash is untouched throughout. Once the metadata is gone, the bootloader
-goes into recovery, and LCRP reinstalls slot A.
+If both copies are ever damaged, the first stage starts the chip's ROM loader.
+`./build.py flash --release` writes the first stage and both copies again.
 
 ## 8. Remaining checks
 

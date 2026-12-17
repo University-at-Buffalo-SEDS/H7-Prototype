@@ -12,6 +12,7 @@
 #include "h7_storage.h"
 #include "h7_telemetry.h"
 #include "launchcore/metadata.h"
+#include "launchcore/storage.h"
 #include "launchcore/update.h"
 #include "leds.h"
 #include "main.h"
@@ -181,6 +182,7 @@ static void publish_status(void)
     if (H7_ENABLE_ENCRYPTION) flags |= 0x10u;
     if (s_hyperram_ok) flags |= 0x20u;
     if (s_hyperflash_ok) flags |= 0x40u;
+    if (h7_boot_bootloader_copies() != 0u) flags |= 0x80u;
     s[2] = flags;
     s[3] = capture_state();
     put_u32(s + 4, h7_uptime_ms());
@@ -240,11 +242,9 @@ static void confirm_boot_once(boot_confirm_reason_t reason)
 {
     if (s_boot_confirmed) return;
     h7_storage_lock();
-    launchcore_metadata_t md;
-    (void)launchcore_metadata_read_latest(&md);
     const uint8_t mine = h7_active_slot() ? LAUNCHCORE_SLOT_B : LAUNCHCORE_SLOT_A;
-    launchcore_status_t st = LAUNCHCORE_OK;
-    if (md.pending_slot == mine || md.confirmed_slot != mine) st = launchcore_confirm_boot();
+    /* Also keeps a bootloader that is on its trial start. */
+    const launchcore_status_t st = launchcore_confirm_boot();
     h7_storage_unlock();
     s_boot_confirmed = st == LAUNCHCORE_OK;
     h7_log(s_boot_confirmed ? "boot confirmed (slot %c, %s)" : "boot confirm failed (slot %c, %s)",
@@ -258,6 +258,9 @@ VOID h7_service_thread_entry(ULONG arg)
     uint32_t last_hb = g_telemetry_heartbeat, last_hb_ms = h7_uptime_ms();
     uint32_t next_confirm_try = 0;
     bool was_connected = false;
+    /* Everything is up: green shows that the application runs.
+     * An LED command from the ground replaces it. */
+    leds_set(0x1FFu, 0x092u); /* LED2, LED5, LED8 */
     for (;;) {
         const uint32_t now = h7_uptime_ms();
         leds_service(now);
@@ -307,7 +310,7 @@ VOID h7_service_thread_entry(ULONG arg)
             s_confirm_now = false;
         }
         if (s_recovery_requested && !ota_stream_busy()) {
-            h7_log("rebooting into bootloader recovery (USART2)");
+            h7_log("rebooting into bootloader recovery");
             h7_storage_lock();
             (void)launchcore_request_recovery();
             h7_storage_unlock();
@@ -329,6 +332,7 @@ VOID h7_service_thread_entry(ULONG arg)
         if (now - last_hb_ms < 3000u) (void)HAL_IWDG_Refresh(&hiwdg1);
 #else
         (void)last_hb_ms;
+        IWDG1->KR = 0xAAAAu; /* a bootloader on trial starts with the watchdog on */
 #endif
         tx_thread_sleep(SERVICE_PERIOD_MS);
     }

@@ -7,6 +7,7 @@
 
 /* ---- memory faults */
 typedef struct {
+    uint32_t checked; /* words read and compared, good and bad */
     uint32_t errors;
     uint32_t bad_bits; /* OR of expected ^ got over every bad word */
     uint32_t first_addr, first_expected, first_got;
@@ -28,12 +29,24 @@ typedef enum {
     HWT_LED_PASS,        /* green, slow breath */
     HWT_LED_FAIL,        /* red, fast blink */
     HWT_LED_INCOMPLETE,  /* amber, slow breath: something was skipped */
-    HWT_LED_RGB_BREATH,  /* red, green, blue, white, one breath each */
+    HWT_LED_UNICORN,     /* round the colour wheel for ever: hwt_unicorn() */
 } hwt_led_mode_t;
 #define HWT_BREATH_MS 2000u
 
 /* 0..HWT_LED_FULL: up and down once per period, squared so it looks even. */
 uint8_t hwt_breath(uint32_t ms, uint32_t period_ms);
+/* Mixed colours, in the order the leds test shows them. */
+#define HWT_COLOUR_COUNT 7u
+const char *hwt_colour_name(unsigned colour);
+/* All three LEDs in one colour. */
+void hwt_colour(unsigned colour, uint8_t level, uint8_t duty[HWT_LED_COUNT]);
+/* Unicorn vomit: all LEDs alike drift round the colour wheel, once per period,
+ * without fading (one colour is always full on). */
+#define HWT_UNICORN_MS 12000u
+void hwt_unicorn(uint32_t ms, uint8_t duty[HWT_LED_COUNT]);
+/* The colour of one RGB LED out of a random number. The strongest of red, green
+ * and blue is full on and the weakest off: never dark, never pale. */
+void hwt_random_colour(uint32_t random, uint8_t rgb[3]);
 /* Duties for an automatic mode (leaves duty alone for HWT_LED_MANUAL).
  * Order LED1..LED9 = D2 R,G,B, D11 R,G,B, D12 R,G,B. */
 void hwt_led_effect(hwt_led_mode_t mode, uint32_t ms, uint8_t duty[HWT_LED_COUNT]);

@@ -338,6 +338,30 @@ void HAL_PCD_DataInStageCallback(PCD_HandleTypeDef *h, uint8_t epnum)
     if (epnum == 0u && (((const uint8_t *)h->Setup)[0] & 0x80u) != 0u) (void)HAL_PCD_EP_Receive(h, 0x00u, NULL, 0u);
 }
 
+/* With USB off: level of D- (PA11) and D+ (PA12) against a weak pull. A host
+ * holds both low with 15 k, which beats the MCU's ~40 k pull-up. */
+static void usb_lines(uint32_t pull, bool *dm, bool *dp)
+{
+    GPIO_InitTypeDef g = {.Pin = GPIO_PIN_11 | GPIO_PIN_12, .Mode = GPIO_MODE_INPUT, .Pull = pull};
+    HAL_GPIO_Init(GPIOA, &g);
+    HAL_Delay(2u);
+    *dm = HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_11) == GPIO_PIN_SET;
+    *dp = HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_12) == GPIO_PIN_SET;
+}
+
+static void usb_check_lines(void)
+{
+    bool dm_up, dp_up, dm_down, dp_down;
+    usb_lines(GPIO_PULLUP, &dm_up, &dp_up);
+    usb_lines(GPIO_PULLDOWN, &dm_down, &dp_down);
+    HAL_GPIO_DeInit(GPIOA, GPIO_PIN_11 | GPIO_PIN_12); /* analog: the USB PHY's */
+    hwt_info("before USB starts, pulled up: D- %u, D+ %u; pulled down: D- %u, D+ %u", dm_up, dp_up, dm_down, dp_down);
+    if (dm_down || dp_down) hwt_info("something holds %s high", dm_down && dp_down ? "D- and D+" : dm_down ? "D-" : "D+");
+    if (dm_up && dp_up) hwt_info("no computer felt on D- or D+: cable, port, or the connection up to J12");
+    else if (dm_up != dp_up) hwt_info("only one line reaches something: suspect %s open", dm_up ? "D- (PA11)" : "D+ (PA12)");
+    else hwt_info("both held low, as by a computer (or a short to GND)");
+}
+
 void test_usb_run(void)
 {
     if (!hwt_clock_ok()) {
@@ -345,6 +369,7 @@ void test_usb_run(void)
         return;
     }
     hwt_info("connect J12 to a computer with a data cable");
+    usb_check_lines();
     MX_USB_OTG_HS_PCD_Init();
     if (!hwt_check(hwt_mx_ok() && HAL_PCD_Start(&hpcd_USB_OTG_HS) == HAL_OK, "USB controller starts")) return;
     hwt_doing("waiting up to 20 s for the computer");
@@ -353,6 +378,11 @@ void test_usb_run(void)
         if (s_usb_described && HAL_GetTick() - t0 > 5000u) break; /* some hosts never configure an unknown device */
         hwt_alive();
     }
+    hwt_info("controller: GOTGCTL 0x%08lX, GCCFG 0x%08lX, DCTL 0x%08lX, DSTS 0x%08lX, PWR_CR3 0x%08lX",
+             (unsigned long)USB_OTG_HS->GOTGCTL, (unsigned long)USB_OTG_HS->GCCFG,
+             (unsigned long)((USB_OTG_DeviceTypeDef *)(USB_OTG_HS_PERIPH_BASE + USB_OTG_DEVICE_BASE))->DCTL,
+             (unsigned long)((USB_OTG_DeviceTypeDef *)(USB_OTG_HS_PERIPH_BASE + USB_OTG_DEVICE_BASE))->DSTS,
+             (unsigned long)PWR->CR3);
     hwt_check(s_usb_resets != 0u, "host seen (%lu bus resets; none = no cable, charge-only cable or D+/D- open)",
               (unsigned long)s_usb_resets);
     hwt_check(s_usb_setups != 0u, "requests received (%lu)", (unsigned long)s_usb_setups);

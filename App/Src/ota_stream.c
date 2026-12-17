@@ -3,8 +3,10 @@
  *
  *   kind 0: full LaunchCore application image linked for the INACTIVE slot
  *           (A/B in HyperFlash; written while executing from the active slot)
- *   kind 1: LaunchCore bundle carrying a signed bootloader (staged in internal
- *           flash, applied by the bootloader on the next reset)
+ *   kind 1: LaunchCore bundle with a signed bootloader, an application for the
+ *           INACTIVE slot, or both. LaunchCore takes it apart while it arrives:
+ *           application to the slot, bootloader to its staging area in internal
+ *           flash (the bootloader installs it on the next reset)
  *
  * Runs in the telemetry thread with the router lock held (P2P callbacks and
  * ota_stream_poll). Storage access is serialised with h7_storage_lock.
@@ -96,6 +98,7 @@ static void respond(uint8_t op, uint8_t status)
     put_u32(r + 4, s_expected);
     put_u32(r + 8, OTA_STREAM_MAX_CHUNK);
     r[12] = h7_active_slot();
+    r[14] = h7_boot_bootloader_copies();
     launchcore_slot_id_t t = s_target_slot;
     if (t == LAUNCHCORE_SLOT_NONE) {
         h7_storage_lock();
@@ -151,8 +154,14 @@ static uint8_t handle_begin(const uint8_t *p, size_t n)
         /* launchcore_update_begin happens on the first chunk, once the image
          * header proves the image was linked for the target slot. */
     } else {
-        if (total > BOARD_BOOTLOADER_STAGING_SIZE) return ST_NO_SPACE;
+        if (total > BOARD_SLOT_A_SIZE + BOARD_BOOTLOADER_STAGING_SIZE) return ST_NO_SPACE;
         h7_storage_lock();
+        s_target_slot = safe_target();
+        /* Too large to be only a bootloader: it needs a slot. */
+        if (s_target_slot == LAUNCHCORE_SLOT_NONE && total > BOARD_BOOTLOADER_STAGING_SIZE) {
+            h7_storage_unlock();
+            return ST_BAD_STATE;
+        }
         const launchcore_status_t st = launchcore_bundle_update_begin(total);
         h7_storage_unlock();
         if (st != LAUNCHCORE_OK) return lc_status(st);
@@ -161,7 +170,7 @@ static uint8_t handle_begin(const uint8_t *p, size_t n)
     s_kind = p[5];
     s_total = total;
     s_expected = 0;
-    h7_log("ota: begin %s, %lu bytes", s_kind == KIND_APP ? "application" : "bootloader bundle",
+    h7_log("ota: begin %s, %lu bytes", s_kind == KIND_APP ? "application" : "bundle",
            (unsigned long)total);
     return ST_OK;
 }
@@ -230,7 +239,7 @@ static uint8_t handle_finish(void)
         abort_transfer();
         return lc_status(st);
     }
-    h7_log("ota: %s staged; rebooting", s_kind == KIND_APP ? "image" : "bootloader");
+    h7_log("ota: %s staged; rebooting", s_kind == KIND_APP ? "image" : "bundle");
     s_lc_active = false;
     s_kind = KIND_NONE;
     s_reset_at_ms = h7_uptime_ms() + 500u;

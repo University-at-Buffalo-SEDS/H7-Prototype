@@ -26,7 +26,7 @@ class ParserTests(unittest.TestCase):
     def test_flash_defaults(self):
         args = parse("flash")
         self.assertEqual(args.stage, "all")
-        self.assertEqual(args.stm32prog_connect, "port=SWD")
+        self.assertEqual(args.stm32prog_connect, build.SWD_CONNECT)
         self.assertFalse(args.erase_persist or args.keep_persist or args.no_build)
         self.assertEqual(build.build_type_from_args(args), "Debug")
 
@@ -70,7 +70,9 @@ class ParserTests(unittest.TestCase):
     def test_default_configure_leaves_cmake_defaults(self):
         cmd = build.configure_command(build.options_from_args(parse("build")))
         self.assertIn("-DCMAKE_BUILD_TYPE=Debug", cmd)
-        self.assertIn("-DH7_ENABLE_ENCRYPTION=OFF", cmd)
+        self.assertIn("-DH7_ENABLE_ENCRYPTION=ON", cmd)
+        self.assertIn("-DH7_ENABLE_ENCRYPTION=OFF",
+                      build.configure_command(build.options_from_args(parse("build", "--no-encryption"))))
         self.assertIn("-DENABLE_BOARD_WATCHDOG=ON", cmd)
         self.assertIn("-DSEDSNET_GIT_REF=main", cmd)
         # Debug: no-sign bench bootloader; the key settings are always explicit
@@ -88,9 +90,21 @@ class ParserTests(unittest.TestCase):
         self.assertTrue(signing("--sign"))
         self.assertFalse(signing("--release", "--no-sign"))
 
+    def test_ui_and_firmware_use_the_same_sedsnet(self):
+        """The wire format changes between major versions: the two then drop each other's messages."""
+        sources = [p for p in (REPO_ROOT / "build").glob("*/_deps/sedsnet-main/last-source.txt")]
+        if not sources:
+            self.skipTest("SEDSnet not fetched yet (run ./build.py build)")
+        newest = max(sources, key=lambda p: p.stat().st_mtime)
+        name = Path(newest.read_text().split()[0]).name
+        manifest = (newest.parent / name / "Cargo.toml").read_text()
+        firmware = re.search(r'^version = "(\d+)', manifest, re.M)[1]
+        lock = (REPO_ROOT / "ui" / "Cargo.lock").read_text()
+        self.assertEqual(re.search(r'name = "SEDSnet"\nversion = "(\d+)', lock)[1], firmware)
+
     def test_option_validation(self):
         for argv in (("build", "--app-version", "1.2"), ("build", "--bootloader-version", "2"),
-                     ("build", "--key-file", "config/dev_e2e.key"),
+                     ("build", "--no-encryption", "--key-file", "config/dev_e2e.key"),
                      ("build", "--signing-key", "/nonexistent/key"),
                      ("build", "--public-key", "/nonexistent/key.pub"),
                      ("build", "--flight", "--no-sign"),
@@ -241,7 +255,7 @@ class CommandTests(unittest.TestCase):
                 self.assertEqual(profile.name, "h7-prototype")
                 self.assertEqual(profile.device_id, 0x483)
                 self.assertEqual(profile.programmer["connect"], "port=SWD mode=UR")
-                self.assertEqual(profile.bootloader_file, build_dir / build.BOOTLOADER_BIN)
+                self.assertEqual(profile.bootloader_file, build_dir / build.BOOTLOADER_HEX)
                 self.assertEqual((profile.bootloader_address, profile.bootloader_max_size), (0x08000000, 0x20000))
                 self.assertEqual((profile.erase_sectors, profile.persist_sectors), ([1, 2], [3, 4]))
                 self.assertEqual((profile.slot_a_base, profile.app), (SLOT_A, build_dir / build.SLOT_A_IMAGE))
@@ -256,12 +270,18 @@ class CommandTests(unittest.TestCase):
                     build.launchcore_tool(Path(tmp, config), "launchcore_flash.py")
 
     def test_ota_test_package_commands(self):
-        self.assertEqual(build.ota_command(Path("/ui/h7-ui"), "/dev/cu.usb", Path("/b/H7.h7fw"), True, Path("/k")),
-                         ["/ui/h7-ui", "ota", "--port", "/dev/cu.usb", "/b/H7.h7fw", "--encrypt", "--key-file", "/k"])
-        self.assertEqual(build.ota_command(Path("/u"), "p", Path("/f"), False, None), ["/u", "ota", "--port", "p", "/f"])
+        self.assertEqual(build.ota_command(Path("/ui/h7-ui"), "/dev/cu.usb", Path("/b/H7.seds"), True, Path("/k")),
+                         ["/ui/h7-ui", "ota", "--port", "/dev/cu.usb", "/b/H7.seds", "--key-file", "/k"])
+        self.assertEqual(build.ota_command(Path("/u"), "p", Path("/f"), False, None),
+                         ["/u", "ota", "--port", "p", "/f", "--no-encrypt"])
+        for flag in ("bootloader", "combined"):
+            part = parse("ota", "--port", "p", f"--{flag}").part
+            self.assertEqual(build.ota_command(Path("/u"), "p", Path("/f"), True, None, part),
+                             ["/u", "ota", "--port", "p", "/f", f"--{flag}"])
+        self.assertIsNone(parse("ota", "--port", "p").part)
         self.assertEqual(build.test_command(),
                          [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"])
-        cmd = build.package_command(Path("/b"), "1.0.0", 3, Path("/b/o.h7fw"), True)
+        cmd = build.package_command(Path("/b"), "1.0.0", 3, Path("/b/o.seds"), True)
         self.assertIn("--bootloader-bundle", cmd)
         self.assertEqual(cmd[cmd.index("--app-version") + 1], "1.0.0")
         self.assertNotIn("--bootloader-bundle", build.package_command(Path("/b"), "1.0.0", 3, Path("/o"), False))

@@ -23,7 +23,7 @@ class PackageTests(unittest.TestCase):
         boot = self.dir / "boot.bin"
         boot.write_bytes(bytes(range(256)) * 8)
         self.bundle = make_bundle(self.dir, boot, 2)
-        self.out = self.dir / "H7-Prototype.h7fw"
+        self.out = self.dir / "H7-Prototype.seds"
 
     def tearDown(self):
         self.tmp.cleanup()

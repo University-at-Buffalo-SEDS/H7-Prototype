@@ -19,6 +19,21 @@ extern DMA_HandleTypeDef hdma_adc1;
 
 static const char *const s_in_names[4] = {"BUF_IN1 (P1-3)", "BUF_IN2 (P1-4)", "BUF_IN3 (P2-3)", "BUF_IN4 (P2-4)"};
 
+/* MX_DMA_Init() enables the stream interrupts; the tests poll and have no
+ * handlers for them. Stopping a stream leaves its interrupt pending, so it would
+ * run as soon as it is enabled, and the default handler never returns. */
+static void dma_setup(void)
+{
+    static const IRQn_Type irqs[] = {DMA1_Stream0_IRQn, DMA1_Stream1_IRQn, DMA1_Stream2_IRQn};
+    __disable_irq();
+    MX_DMA_Init();
+    for (unsigned i = 0; i < sizeof(irqs) / sizeof(irqs[0]); ++i) {
+        HAL_NVIC_DisableIRQ(irqs[i]);
+        HAL_NVIC_ClearPendingIRQ(irqs[i]);
+    }
+    __enable_irq();
+}
+
 /* ------------------------------------------------------------------ ADC helpers */
 
 static bool adc1_setup(void)
@@ -144,8 +159,7 @@ static int32_t pulled_mv(unsigned input, uint32_t pull)
 /* The application's path: TIM6 at 1 kHz triggers a 4-channel scan into a DMA ring. */
 static void check_dma_scan(void)
 {
-    MX_DMA_Init();
-    HAL_NVIC_DisableIRQ(DMA1_Stream0_IRQn);
+    dma_setup();
     (void)HAL_ADC_DeInit(&hadc1);
     MX_ADC1_Init();
     MX_TIM6_Init();
@@ -195,9 +209,7 @@ void test_adc_live(void)
 
 static bool dac_setup(void)
 {
-    MX_DMA_Init();
-    HAL_NVIC_DisableIRQ(DMA1_Stream1_IRQn);
-    HAL_NVIC_DisableIRQ(DMA1_Stream2_IRQn);
+    dma_setup();
     MX_DAC1_Init();
     (void)HAL_DAC_Stop(&hdac1, DAC_CHANNEL_1); /* the mode may only change while a channel is off */
     (void)HAL_DAC_Stop(&hdac1, DAC_CHANNEL_2);

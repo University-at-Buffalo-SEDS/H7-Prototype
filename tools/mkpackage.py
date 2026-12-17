@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Build the H7 Prototype firmware package (.h7fw).
+"""Build the H7 Prototype firmware package (.seds).
 
-A .h7fw is a ZIP archive holding both slot-linked application images, the
+A .seds (the same format for every SEDS board: LaunchCore docs/seds_package.md) is a ZIP archive holding both slot-linked application images, the
 optional bootloader bundle (all signed, or all unsigned for no-sign bench boards) and manifest.json:
 
     {"format": 1, "board": "H7-Prototype", "app_version": "1.2.3",
@@ -148,7 +148,7 @@ def make_package(slot_a: Path, slot_b: Path, output: Path, app_version: str,
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Create an H7 Prototype .h7fw firmware package.")
+    parser = argparse.ArgumentParser(description="Create an H7 Prototype .seds firmware package.")
     parser.add_argument("--slot-a", required=True, type=Path)
     parser.add_argument("--slot-b", required=True, type=Path)
     parser.add_argument("--bootloader-bundle", type=Path)

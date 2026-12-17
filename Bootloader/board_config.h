@@ -6,13 +6,13 @@
  * regexes (suffix matches must stay unique -- see tests/test_board_config.py).
  *
  * Internal flash (1 MiB, single bank, 8 x 128 KiB sectors, 32-byte flash word):
- *   0x08000000  bootloader                128 KiB  sector 0
+ *   0x08000000  first stage               128 KiB  sector 0 (starts a bootloader copy; never updated)
  *   0x08020000  LaunchCore metadata copy 0 128 KiB  sector 1
  *   0x08040000  LaunchCore metadata copy 1 128 KiB  sector 2
  *   0x08060000  persistent store          256 KiB  sectors 3-4 (two banks)
- *   0x080A0000  bootloader update staging 128 KiB  sector 5
+ *   0x080A0000  bootloader copy A         128 KiB  sector 5 (an update goes to the copy that does not run)
  *   0x080C0000  provisioning record       128 KiB  sector 6 (per-vehicle secrets)
- *   0x080E0000  reserved                  128 KiB  sector 7
+ *   0x080E0000  bootloader copy B         128 KiB  sector 7
  *
  * HyperFlash (64 MiB, memory mapped at 0x90000000 by OCTOSPI1, 256 KiB sectors):
  *   0x90000000  guard (never written; hybrid 4 KiB parameter sectors if reconfigured)
@@ -31,6 +31,7 @@
 #define LAUNCHCORE_INTERNAL_FLASH_SIZE 0x00100000u
 #define LAUNCHCORE_INTERNAL_SRAM_BASE 0x24000000u
 #define LAUNCHCORE_INTERNAL_SRAM_SIZE 0x00050000u
+/* The region at 0x08000000: the first stage. */
 #define LAUNCHCORE_BOOTLOADER_SIZE 0x00020000u
 
 /* Internal flash geometry (128 KiB sectors, 256-bit flash word). */
@@ -42,6 +43,10 @@
 #define BOARD_METADATA_BYTES 0x00020000u
 #define BOARD_PERSIST_BASE 0x08060000u
 #define BOARD_PERSIST_SIZE 0x00040000u
+/* Two bootloader copies (LaunchCore docs/two_bootloader_copies.md). The staging
+ * area is whichever does not run; A is only the default. */
+#define BOARD_BOOTLOADER_COPY_A_BASE 0x080A0000u
+#define BOARD_BOOTLOADER_COPY_B_BASE 0x080E0000u
 #define BOARD_BOOTLOADER_STAGING_BASE 0x080A0000u
 #define BOARD_BOOTLOADER_STAGING_SIZE 0x00020000u
 /* Provisioning record (LaunchCore launchcore/provision.h): the SEDSnet E2E key

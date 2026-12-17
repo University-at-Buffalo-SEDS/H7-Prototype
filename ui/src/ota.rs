@@ -96,6 +96,8 @@ pub struct OtaResponse {
     pub max_chunk: u32,
     pub active_slot: u8,
     pub target_slot: u8,
+    /// 0: one bootloader, no first stage. Else 1 (A) or 2 (B) runs, +4 on trial.
+    pub bootloader_copies: u8,
     pub target_slot_base: u32,
     pub active_app_version: u32,
     pub bootloader_version: u32,
@@ -117,6 +119,7 @@ impl OtaResponse {
             max_chunk: u32_at(8),
             active_slot: b[12],
             target_slot: b[13],
+            bootloader_copies: b[14],
             target_slot_base: u32_at(16),
             active_app_version: u32_at(20),
             bootloader_version: u32_at(24),
@@ -131,6 +134,7 @@ impl OtaResponse {
         v[8..12].copy_from_slice(&self.max_chunk.to_le_bytes());
         v[12] = self.active_slot;
         v[13] = self.target_slot;
+        v[14] = self.bootloader_copies;
         v[16..20].copy_from_slice(&self.target_slot_base.to_le_bytes());
         v[20..24].copy_from_slice(&self.active_app_version.to_le_bytes());
         v[24..28].copy_from_slice(&self.bootloader_version.to_le_bytes());
@@ -158,8 +162,14 @@ impl OtaResponse {
 pub struct OtaConfig {
     /// Requested CHUNK data size (rounded down to a multiple of 32, capped by max_chunk).
     pub chunk_size: usize,
-    /// Response timeout for STATUS/BEGIN/CHUNK.
+    /// Response timeout for STATUS/CHUNK. The firmware erases a flash sector
+    /// whenever a chunk enters it, so some answers are late; that only costs a
+    /// repeated chunk.
     pub response_timeout: Duration,
+    /// The CHUNK that starts an image makes the board erase twice before it
+    /// answers: the update record (internal flash) and the slot's first sector.
+    /// That is the first chunk, or one further on in a combined bundle.
+    pub erase_timeout: Duration,
     /// BEGIN may erase the target slot; allow longer.
     pub begin_timeout: Duration,
     /// FINISH validates (CRC + SHA-256) the whole image; allow longer.
@@ -173,6 +183,7 @@ impl Default for OtaConfig {
         Self {
             chunk_size: DEFAULT_CHUNK,
             response_timeout: Duration::from_millis(2000),
+            erase_timeout: Duration::from_secs(10),
             begin_timeout: Duration::from_secs(30),
             finish_timeout: Duration::from_secs(30),
             max_retries: 5,
@@ -209,6 +220,8 @@ pub struct OtaOutcome {
     pub image_version: u32,
     pub image_version_string: String,
     pub image_slot_base: Option<u32>,
+    /// The bootloader version, when one was sent.
+    pub bootloader_version: Option<u32>,
     /// STATUS response captured before BEGIN.
     pub before: OtaResponse,
     /// False when FINISH timed out (the board may already be rebooting).
@@ -286,6 +299,9 @@ impl OtaClient {
         match self.phase {
             OtaPhase::Begin => self.cfg.begin_timeout,
             OtaPhase::Finish => self.cfg.finish_timeout,
+            OtaPhase::Transfer if self.offset == 0 || self.kind == UpdateKind::Combined => {
+                self.cfg.erase_timeout.max(self.cfg.response_timeout)
+            }
             _ => self.cfg.response_timeout,
         }
     }
@@ -382,6 +398,7 @@ impl OtaClient {
             image_version: img.version,
             image_version_string: img.version_string(),
             image_slot_base: img.slot_base,
+            bootloader_version: img.bootloader_version,
             before: self.before.unwrap_or_default(),
             finish_confirmed: confirmed,
             retries: self.total_retries,
@@ -409,6 +426,15 @@ impl OtaClient {
                     return self.fail(format!("STATUS rejected: {}", status_name(resp.status)));
                 }
                 self.before = Some(resp);
+                let skip = self.source.bootloader_skipped(resp.bootloader_version, resp.bootloader_copies != 0);
+                match (self.kind, skip) {
+                    (UpdateKind::Combined, Some(why)) => {
+                        self.log.push(format!("{why}; sending only the application"));
+                        self.kind = UpdateKind::Application;
+                    }
+                    (UpdateKind::Bootloader, Some(why)) => return self.fail(why),
+                    _ => {}
+                }
                 let image = match self.source.select(self.kind, resp.target_slot_base) {
                     Ok(i) => i,
                     Err(e) => return self.fail(format!("{e:#}")),
@@ -417,7 +443,7 @@ impl OtaClient {
                 self.log.push(format!("sending {}", image.description));
                 let kind = match self.kind {
                     UpdateKind::Application => KIND_APPLICATION,
-                    UpdateKind::Bootloader => KIND_BUNDLE,
+                    UpdateKind::Bootloader | UpdateKind::Combined => KIND_BUNDLE,
                 };
                 let len = image.bytes.len() as u32;
                 self.image = Some(image);
@@ -425,6 +451,18 @@ impl OtaClient {
                 self.send(encode_begin(len, kind))
             }
             OtaPhase::Begin => {
+                if resp.status == status::NO_SPACE && self.kind == UpdateKind::Combined {
+                    // Firmware from before combined updates.
+                    self.log.push("the board cannot take both at once yet; sending only the application (run the update again for the bootloader)".into());
+                    self.kind = UpdateKind::Application;
+                    let image = match self.source.select(self.kind, resp.target_slot_base) {
+                        Ok(i) => i,
+                        Err(e) => return self.fail(format!("{e:#}")),
+                    };
+                    let len = image.bytes.len() as u32;
+                    self.image = Some(image);
+                    return self.send(encode_begin(len, KIND_APPLICATION));
+                }
                 if resp.status != status::OK {
                     return self.fail(format!("BEGIN rejected: {}", status_name(resp.status)));
                 }
@@ -441,27 +479,30 @@ impl OtaClient {
                 let total = self.image.as_ref().unwrap().bytes.len();
                 let exp = resp.expected_offset as usize;
                 match resp.status {
-                    status::OK => {
-                        if exp == self.inflight_end {
-                            self.offset = exp;
-                        } else if self.resync_ok(exp, total) {
-                            self.log.push(format!("board expects offset {exp}; resyncing"));
-                            self.offset = exp;
-                        } else {
-                            return self.fail(format!(
-                                "board acknowledged offset {exp}, expected {}",
-                                self.inflight_end
-                            ));
-                        }
+                    // The chunk is written. BAD_OFFSET says so too, when the
+                    // board answers our second copy and the first OK was lost.
+                    status::OK | status::BAD_OFFSET if exp == self.inflight_end => {
+                        self.offset = exp;
                         self.next_chunk()
                     }
-                    status::BAD_OFFSET if self.resync_ok(exp, total) && self.total_retries < 1000 => {
-                        // A retry raced an already-applied chunk; continue from the board's offset.
-                        self.log.push(format!("board reported bad offset; resuming at {exp}"));
+                    // The board waits for the chunk already on its way: this is
+                    // a late answer to an earlier copy. Sending again here would
+                    // keep one more request in flight for the rest of the update.
+                    status::OK | status::BAD_OFFSET if exp == self.offset => OtaStep::Wait,
+                    status::OK | status::BAD_OFFSET if self.resync_ok(exp, total) && self.total_retries < 1000 => {
+                        self.log.push(format!("board expects offset {exp}; resuming there"));
                         self.total_retries += 1;
                         self.offset = exp;
                         self.next_chunk()
                     }
+                    status::OK => self.fail(format!(
+                        "board acknowledged offset {exp}, expected {}",
+                        self.inflight_end
+                    )),
+                    status::BAD_OFFSET => self.fail(format!(
+                        "CHUNK at offset {} rejected: bad offset (board expects {exp})",
+                        self.offset
+                    )),
                     s => self.fail(format!("CHUNK at offset {} rejected: {}", self.offset, status_name(s))),
                 }
             }
@@ -491,6 +532,7 @@ pub struct FakeOtaBoard {
     pub slot_bases: [u32; 2],
     pub active_app_version: u32,
     pub bootloader_version: u32,
+    pub bootloader_copies: u8,
     pub max_chunk: u32,
     pub begun: Option<u8>,
     pub expected: u32,
@@ -503,6 +545,8 @@ pub struct FakeOtaBoard {
     pub drop_chunk_numbers: Vec<u32>,
     pub chunk_requests: u32,
     pub chunk_sizes: Vec<usize>,
+    /// Firmware from before combined updates: a bundle must fit the 128 KiB staging area.
+    pub old_firmware: bool,
 }
 
 impl Default for FakeOtaBoard {
@@ -512,6 +556,7 @@ impl Default for FakeOtaBoard {
             slot_bases: [0x9004_0000, 0x9104_0000],
             active_app_version: crate::codec::pack_version(1, 0, 0, 0),
             bootloader_version: 2,
+            bootloader_copies: 0,
             max_chunk: MAX_CHUNK as u32,
             begun: None,
             expected: 0,
@@ -522,6 +567,7 @@ impl Default for FakeOtaBoard {
             drop_chunk_numbers: Vec::new(),
             chunk_requests: 0,
             chunk_sizes: Vec::new(),
+            old_firmware: false,
         }
     }
 }
@@ -539,6 +585,7 @@ impl FakeOtaBoard {
             max_chunk: self.max_chunk,
             active_slot: self.active_slot,
             target_slot: self.target_slot(),
+            bootloader_copies: self.bootloader_copies,
             target_slot_base: self.slot_bases[self.target_slot() as usize],
             active_app_version: self.active_app_version,
             bootloader_version: self.bootloader_version,
@@ -558,7 +605,7 @@ impl FakeOtaBoard {
                 let kind = req[5];
                 if kind > 1 || total == 0 {
                     status::BAD_MESSAGE
-                } else if total > 32 * 1024 * 1024 {
+                } else if total > 32 * 1024 * 1024 || (self.old_firmware && kind == KIND_BUNDLE && total > 128 * 1024) {
                     status::NO_SPACE
                 } else {
                     self.begun = Some(kind);
@@ -625,7 +672,10 @@ impl FakeOtaBoard {
                 .map(|i| i.header.slot_base_addr == self.slot_bases[self.target_slot() as usize])
                 .unwrap_or(false),
             _ => LaunchCoreBundle::parse(self.buffer.clone())
-                .map(|b| b.header.bootloader_version > self.bootloader_version)
+                .map(|b| match b.app() {
+                    Ok(Some(app)) => app.header.slot_base_addr == self.slot_bases[self.target_slot() as usize],
+                    _ => b.header.bootloader_version > self.bootloader_version,
+                })
                 .unwrap_or(false),
         };
         if !ok {
@@ -645,7 +695,11 @@ impl FakeOtaBoard {
                     self.active_app_version = img.header.packed_version();
                 }
             } else if let Ok(b) = LaunchCoreBundle::parse(bytes) {
-                self.bootloader_version = b.header.bootloader_version;
+                if let Ok(Some(app)) = b.app() {
+                    self.active_slot = self.target_slot();
+                    self.active_app_version = app.header.packed_version();
+                }
+                self.bootloader_version = self.bootloader_version.max(b.header.bootloader_version);
             }
         }
         self.expected = 0;
@@ -682,6 +736,13 @@ mod tests {
         (0..n).map(|i| (i ^ (i >> 8)) as u8).collect()
     }
 
+    /// A bootloader linked for internal flash, as boards without a first stage have it.
+    fn bootloader(n: usize) -> Vec<u8> {
+        let mut b = payload(n);
+        b[4..8].copy_from_slice(&0x0800_0301u32.to_le_bytes());
+        b
+    }
+
     #[test]
     fn response_layout() {
         let r = OtaResponse {
@@ -691,6 +752,7 @@ mod tests {
             max_chunk: 448,
             active_slot: 1,
             target_slot: 0,
+            bootloader_copies: 2,
             target_slot_base: A,
             active_app_version: 0x01020304,
             bootloader_version: 9,
@@ -700,7 +762,7 @@ mod tests {
         assert_eq!(&b[..4], &[0x82, 3, 0, 0]);
         assert_eq!(&b[4..8], &0x1234u32.to_le_bytes());
         assert_eq!(&b[8..12], &448u32.to_le_bytes());
-        assert_eq!(&b[12..16], &[1, 0, 0, 0]);
+        assert_eq!(&b[12..16], &[1, 0, 2, 0]);
         assert_eq!(&b[16..20], &A.to_le_bytes());
         assert_eq!(&b[20..24], &0x01020304u32.to_le_bytes());
         assert_eq!(&b[24..28], &9u32.to_le_bytes());
@@ -762,6 +824,69 @@ mod tests {
         assert_eq!(board.finished.unwrap().1, ib);
     }
 
+    /// The board is slow to answer the chunks numbered in `slow`, so the client
+    /// times out and sends each again; the board then answers both copies.
+    fn run_slow_board(slow: &[u32], image: &[u8]) -> (Result<OtaOutcome, String>, FakeOtaBoard) {
+        let mut board = FakeOtaBoard::default();
+        let src = FirmwareSource::from_bytes(image.to_vec()).unwrap();
+        let mut c = OtaClient::new(src, UpdateKind::Application, OtaConfig::default());
+        let mut to_board = std::collections::VecDeque::new();
+        let mut sent = 0;
+        let mut step = c.start();
+        for _ in 0..100_000 {
+            match step {
+                OtaStep::Send(req) => {
+                    let first = c.attempts == 0 && req[0] == OP_CHUNK;
+                    to_board.push_back(req);
+                    if first {
+                        sent += 1;
+                        if slow.contains(&sent) {
+                            step = c.on_timeout();
+                            continue;
+                        }
+                    }
+                }
+                OtaStep::Wait => {}
+                OtaStep::Done(o) => return (Ok(o), board),
+                OtaStep::Failed(e) => return (Err(e), board),
+            }
+            step = match to_board.pop_front() {
+                Some(req) => c.on_response(&board.handle(&req).unwrap()),
+                None => c.on_timeout(),
+            };
+        }
+        panic!("did not terminate");
+    }
+
+    #[test]
+    fn late_answers_do_not_multiply_requests() {
+        let ib = build_test_image(B, [1, 0, 0, 0], &payload(800_000), 0x400);
+        let (out, board) = run_slow_board(&[1, 40, 41, 900], &ib);
+        assert_eq!(out.unwrap().retries, 4);
+        let chunks = ib.len().div_ceil(DEFAULT_CHUNK) as u32;
+        assert_eq!(board.chunk_requests, chunks + 4);
+        assert_eq!(board.finished.unwrap().1, ib);
+    }
+
+    #[test]
+    fn the_chunk_that_erases_twice_gets_more_time() {
+        let ib = build_test_image(B, [1, 0, 0, 0], &payload(4000), 0x200);
+        let mut board = FakeOtaBoard::default();
+        let cfg = OtaConfig::default();
+        let mut c = OtaClient::new(FirmwareSource::from_bytes(ib).unwrap(), UpdateKind::Application, cfg.clone());
+        let mut step = c.start();
+        let mut chunks = Vec::new();
+        while let OtaStep::Send(req) = step {
+            if req[0] == OP_CHUNK {
+                chunks.push(c.timeout());
+            }
+            step = c.on_response(&board.handle(&req).unwrap());
+        }
+        assert!(matches!(step, OtaStep::Done(_)));
+        assert_eq!(chunks[0], cfg.erase_timeout);
+        assert!(chunks.len() > 2 && chunks[1..].iter().all(|t| *t == cfg.response_timeout));
+    }
+
     #[test]
     fn gives_up_after_max_retries() {
         let ib = build_test_image(B, [1, 0, 0, 0], &payload(4000), 0x200);
@@ -775,7 +900,7 @@ mod tests {
 
     #[test]
     fn bootloader_bundle_update() {
-        let bundle = build_test_bundle(3, &payload(2000));
+        let bundle = build_test_bundle(3, &bootloader(2000));
         let mut board = FakeOtaBoard::default();
         let mut c = OtaClient::new(FirmwareSource::from_bytes(bundle.clone()).unwrap(), UpdateKind::Bootloader, OtaConfig::default());
         let out = run(&mut c, &mut board).unwrap();
@@ -786,11 +911,62 @@ mod tests {
     }
 
     #[test]
+    fn combined_update() {
+        let ia = build_test_image(A, [2, 0, 0, 0], &payload(200_000), 0x200);
+        let ib = build_test_image(B, [2, 0, 0, 0], &payload(200_000), 0x200);
+        let pkg = build_test_package("2.0.0", (&ia, A), (&ib, B), Some(&build_test_bundle(3, &bootloader(2000))));
+        let client = || OtaClient::new(FirmwareSource::from_bytes(pkg.clone()).unwrap(), UpdateKind::Combined, OtaConfig::default());
+        let mut board = FakeOtaBoard::default();
+        let out = run(&mut client(), &mut board).unwrap();
+        assert_eq!((out.kind, out.bootloader_version), (UpdateKind::Combined, Some(3)));
+        board.reboot();
+        assert_eq!((board.active_slot, board.bootloader_version), (1, 3));
+        assert_eq!(format_packed_version(board.active_app_version), "2.0.0.0");
+
+        // Again: the bootloader is current, so only the application goes, to the other slot.
+        let out = run(&mut client(), &mut board).unwrap();
+        assert_eq!((out.kind, out.image_slot_base), (UpdateKind::Application, Some(A)));
+
+        let mut old = FakeOtaBoard { old_firmware: true, ..Default::default() };
+        let out = run(&mut client(), &mut old).unwrap();
+        assert_eq!(out.kind, UpdateKind::Application);
+    }
+
+    /// A bootloader that runs from RAM only goes to boards with a first stage.
+    #[test]
+    fn the_bootloader_goes_only_where_it_runs() {
+        let ia = build_test_image(A, [2, 0, 0, 0], &payload(20_000), 0x200);
+        let ib = build_test_image(B, [2, 0, 0, 0], &payload(20_000), 0x200);
+        let bundle = |version, reset: u32| {
+            let mut bootloader = payload(2000);
+            bootloader[4..8].copy_from_slice(&reset.to_le_bytes());
+            build_test_bundle(version, &bootloader)
+        };
+        for (reset, copies, kind) in [
+            (0x2400_0301, 0, UpdateKind::Application),
+            (0x2400_0301, 1, UpdateKind::Combined),
+            (0x0800_0301, 0, UpdateKind::Combined),
+            (0x0800_0301, 2, UpdateKind::Application),
+        ] {
+            let pkg = build_test_package("2.0.0", (&ia, A), (&ib, B), Some(&bundle(5, reset)));
+            let source = FirmwareSource::from_bytes(pkg).unwrap();
+            assert_eq!(source.default_kind(), UpdateKind::Combined);
+            assert_eq!(source.kind_for(4, copies != 0), kind);
+            let mut board = FakeOtaBoard { bootloader_version: 4, bootloader_copies: copies, ..Default::default() };
+            let out = run(&mut OtaClient::new(source.clone(), UpdateKind::Combined, OtaConfig::default()), &mut board).unwrap();
+            assert_eq!(out.kind, kind);
+            let mut board = FakeOtaBoard { bootloader_version: 4, bootloader_copies: copies, ..Default::default() };
+            let alone = run(&mut OtaClient::new(source, UpdateKind::Bootloader, OtaConfig::default()), &mut board);
+            assert_eq!(alone.is_ok(), kind == UpdateKind::Combined, "{alone:?}");
+        }
+    }
+
+    #[test]
     fn board_rejection_is_reported() {
-        let bundle = build_test_bundle(2, &payload(200)); // not newer than running (2)
+        let bundle = build_test_bundle(2, &bootloader(200)); // not newer than running (2)
         let mut board = FakeOtaBoard::default();
         let mut c = OtaClient::new(FirmwareSource::from_bytes(bundle).unwrap(), UpdateKind::Bootloader, OtaConfig::default());
         let err = run(&mut c, &mut board).unwrap_err();
-        assert!(err.contains("FINISH rejected: bad image"), "{err}");
+        assert!(err.contains("already installed"), "{err}");
     }
 }

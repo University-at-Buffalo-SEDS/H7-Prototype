@@ -36,7 +36,7 @@ TESTS = (
     HwTest("sd", "micro-SD: read 1 MiB, write/verify/restore the last 4 KiB. Skipped without a card."),
     HwTest("can", "CAN: transceiver echo, controller loopback, one frame on the bus. No other node needed."),
     HwTest("header", "P3 GPIOs: shorts to GND/3V3 and to each other. Nothing may be plugged into P3."),
-    HwTest("leds", "LED gate nets, then each colour in turn, then all LEDs breathe R, G, B, white (check by eye)."),
+    HwTest("leds", "LED gate nets, then each colour in turn, then all LEDs breathe through the colours, then unicorn vomit, then 30 s of random colours every 50 ms (check by eye)."),
     HwTest("usb", "USB-C: a computer enumerates the board.", "a USB data cable from J12 to a computer"),
     HwTest("uart", "UART4: 256 bytes looped back.", "a jumper across J10 pins 1-2"),
     HwTest("loop", "DAC outputs through the output buffers, wires and input buffers into the ADC.",
@@ -66,7 +66,7 @@ def needs(names: Iterable[str]) -> list[str]:
 
 def timeout_for(names: Iterable[str]) -> float:
     """Generous: a hung test costs up to 14 s until the watchdog moves on."""
-    slow = {"h7": 30.0, "ram": 90.0, "flash": 90.0, "usb": 30.0, "leds": 15.0, "sd": 30.0}
+    slow = {"h7": 30.0, "ram": 90.0, "flash": 90.0, "usb": 30.0, "leds": 150.0, "sd": 30.0}
     return 20.0 + sum(slow.get(name, 15.0) for name in names)
 
 

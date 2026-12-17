@@ -1,4 +1,4 @@
-//! LaunchCore image / bundle parsing and `.h7fw` firmware packages.
+//! LaunchCore image / bundle parsing and `.seds` firmware packages.
 //!
 //! Layouts follow `SEDSLauchCore/bootloader/include/launchcore/image.h`
 //! (`launchcore_image_header_t`, 164 bytes packed) and `bundle.h`
@@ -194,11 +194,24 @@ pub struct BundleHeader {
     pub header_crc32: u32,
 }
 
-/// A validated `.lcbundle` carrying a bootloader update.
+/// A validated `.lcbundle` with a bootloader, and an application as well when
+/// it is a combined one.
 #[derive(Debug, Clone)]
 pub struct LaunchCoreBundle {
     pub header: BundleHeader,
     pub bytes: Vec<u8>,
+}
+
+/// Artifact alignment of mkbundle.py.
+const BUNDLE_ALIGN: usize = 256;
+
+/// The application part of a bundle whose header is plausible.
+fn app_in_bundle(b: &[u8]) -> Option<Vec<u8>> {
+    if b.len() < BUNDLE_HEADER_SIZE {
+        return None;
+    }
+    let (offset, size) = (le32(b, 128) as usize, le32(b, 132) as usize);
+    (size != 0).then(|| b.get(offset..offset.checked_add(size)?).map(<[u8]>::to_vec)).flatten()
 }
 
 fn range_ok(offset: u32, size: u32, header_size: u32, total: u32) -> bool {
@@ -259,12 +272,7 @@ impl LaunchCoreBundle {
             "bootloader section out of range"
         );
         ensure!(range_ok(header.app_offset, header.app_size, hs, header.total_size), "app section out of range");
-        ensure!(header.bootloader_size > 0, "bundle carries no bootloader; a bootloader update needs one");
-        ensure!(
-            header.app_size == 0,
-            "bundle also carries an application ({} bytes); the OTA bootloader update expects a bootloader-only bundle",
-            header.app_size
-        );
+        ensure!(header.bootloader_size > 0, "bundle carries no bootloader");
         ensure!(
             header.bootloader_signature_size == 0 || header.bootloader_signature_size == BOOTLOADER_SIGNATURE_SIZE,
             "bootloader signature size {} invalid (expected {BOOTLOADER_SIGNATURE_SIZE}, or 0 for an unsigned bundle)",
@@ -278,7 +286,48 @@ impl LaunchCoreBundle {
             header.bootloader_crc32
         );
         ensure!(sha256(bl) == header.bootloader_sha256, "bootloader SHA-256 mismatch");
-        Ok(Self { header, bytes })
+        let bundle = Self { header, bytes };
+        if let Some(app) = bundle.app()? {
+            ensure!(app.header.image_sha256 == bundle.header.app_sha256, "application SHA-256 differs from the bundle header");
+        }
+        Ok(bundle)
+    }
+
+    /// The bootloader runs from RAM: it needs the first stage in sector 0 that
+    /// loads it. One linked for internal flash is for boards without.
+    pub fn needs_first_stage(&self) -> bool {
+        let at = self.header.bootloader_offset as usize + 4;
+        self.bytes.get(at..at + 4).is_some_and(|b| !(0x0800_0000..0x0820_0000).contains(&le32(b, 0)))
+    }
+
+    /// The application of a combined bundle.
+    pub fn app(&self) -> Result<Option<LaunchCoreImage>> {
+        app_in_bundle(&self.bytes).map(LaunchCoreImage::parse).transpose().context("application in the bundle")
+    }
+
+    /// This bundle's bootloader with `app`, or alone. The signature covers the
+    /// bootloader (hash, version, size) and the application carries its own, so
+    /// no key is needed to put signed parts together.
+    pub fn with_app(&self, app: Option<&LaunchCoreImage>) -> Result<Self> {
+        let align = |v: usize| v.next_multiple_of(BUNDLE_ALIGN);
+        let end = (self.header.bootloader_offset + self.header.bootloader_size) as usize;
+        let mut b = self.bytes[..end].to_vec();
+        let (mut app_offset, mut app_size, mut app_sha) = (0u32, 0u32, [0u8; 32]);
+        if let Some(a) = app {
+            b.resize(align(end), 0);
+            app_offset = b.len() as u32;
+            app_size = a.bytes.len() as u32;
+            app_sha = a.header.image_sha256;
+            b.extend_from_slice(&a.bytes);
+        }
+        let total = b.len() as u32;
+        b[8..12].copy_from_slice(&total.to_le_bytes());
+        b[128..132].copy_from_slice(&app_offset.to_le_bytes());
+        b[132..136].copy_from_slice(&app_size.to_le_bytes());
+        b[136..168].copy_from_slice(&app_sha);
+        let crc = crc32fast::hash(&b[..168]);
+        b[168..172].copy_from_slice(&crc.to_le_bytes());
+        Self::parse(b)
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -288,7 +337,11 @@ impl LaunchCoreBundle {
 
     pub fn describe(&self) -> String {
         format!(
-            "LaunchCore bundle: bootloader version {}, {} bytes, {}",
+            "LaunchCore bundle: {}bootloader version {}, {} bytes, {}",
+            match self.app() {
+                Ok(Some(a)) => format!("app v{} for slot base 0x{:08x} and ", a.header.version_string(), a.header.slot_base_addr),
+                _ => String::new(),
+            },
             self.header.bootloader_version,
             self.bytes.len(),
             if self.header.bootloader_signature_size != 0 {
@@ -301,7 +354,7 @@ impl LaunchCoreBundle {
 }
 
 // ---------------------------------------------------------------------------
-// .h7fw firmware package
+// .seds firmware package (LaunchCore docs/seds_package.md; .h7fw is its old name)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -321,7 +374,7 @@ pub struct Manifest {
 
 pub const PACKAGE_BOARD: &str = "H7-Prototype";
 
-/// A validated `.h7fw` package: both slot images (and optionally a bundle).
+/// A validated `.seds` package: both slot images (and optionally a bundle).
 #[derive(Debug, Clone)]
 pub struct FirmwarePackage {
     pub manifest: Manifest,
@@ -438,6 +491,8 @@ pub enum FirmwareSource {
 pub enum UpdateKind {
     Application,
     Bootloader,
+    /// Both in one transfer: the bootloader updates itself, then starts the new application.
+    Combined,
 }
 
 impl FirmwareSource {
@@ -454,17 +509,70 @@ impl FirmwareSource {
         if bytes.len() >= 4 {
             match le32(&bytes, 0) {
                 IMAGE_MAGIC => return Ok(Self::Image(LaunchCoreImage::parse(bytes)?)),
+                // An application-only bundle is just an image in a wrapper.
+                BUNDLE_MAGIC if bytes.len() >= BUNDLE_HEADER_SIZE && le32(&bytes, 16) == 0 => {
+                    let app = app_in_bundle(&bytes).ok_or_else(|| anyhow!("the bundle is empty or cut short"))?;
+                    return Ok(Self::Image(LaunchCoreImage::parse(app)?));
+                }
                 BUNDLE_MAGIC => return Ok(Self::Bundle(LaunchCoreBundle::parse(bytes)?)),
                 _ => {}
             }
         }
-        bail!("unrecognised firmware file (expected .h7fw, .launchcore.img or .lcbundle)")
+        bail!("unrecognised firmware file (expected .seds, .launchcore.img or .lcbundle)")
     }
 
+    /// Everything in the file. `OtaClient` leaves the bootloader out when the
+    /// board does not need it or cannot take it.
     pub fn default_kind(&self) -> UpdateKind {
+        [UpdateKind::Combined, UpdateKind::Bootloader].into_iter().find(|k| self.offers(*k)).unwrap_or(UpdateKind::Application)
+    }
+
+    /// What to install on a board with this bootloader.
+    pub fn kind_for(&self, bootloader_version: u32, first_stage: bool) -> UpdateKind {
+        match self.default_kind() {
+            UpdateKind::Combined if self.bootloader_skipped(bootloader_version, first_stage).is_some() => UpdateKind::Application,
+            kind => kind,
+        }
+    }
+
+    /// Why this file's bootloader does not go onto such a board, if so.
+    pub fn bootloader_skipped(&self, installed: u32, first_stage: bool) -> Option<String> {
+        let bundle = match self {
+            Self::Package(p) => p.bundle.as_ref()?,
+            Self::Bundle(b) => b,
+            Self::Image(_) => return None,
+        };
+        let new = bundle.header.bootloader_version;
+        if new <= installed {
+            Some(format!("bootloader version {installed} is already installed"))
+        } else if bundle.needs_first_stage() && !first_stage {
+            Some(format!("bootloader version {new} needs an ST-Link once: ./build.py flash --release"))
+        } else if !bundle.needs_first_stage() && first_stage {
+            Some(format!("bootloader version {new} is for boards with a single bootloader"))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the file has what `kind` installs.
+    pub fn offers(&self, kind: UpdateKind) -> bool {
+        let (app, bootloader) = match self {
+            Self::Package(p) => (true, p.bundle.is_some()),
+            Self::Image(_) => (true, false),
+            Self::Bundle(b) => (b.header.app_size != 0, true),
+        };
+        match kind {
+            UpdateKind::Application => app,
+            UpdateKind::Bootloader => bootloader,
+            UpdateKind::Combined => app && bootloader,
+        }
+    }
+
+    pub fn bootloader_version(&self) -> Option<u32> {
         match self {
-            Self::Bundle(_) => UpdateKind::Bootloader,
-            _ => UpdateKind::Application,
+            Self::Package(p) => p.bundle.as_ref().map(|b| b.header.bootloader_version),
+            Self::Image(_) => None,
+            Self::Bundle(b) => Some(b.header.bootloader_version),
         }
     }
 
@@ -496,15 +604,32 @@ impl FirmwareSource {
             (UpdateKind::Application, Self::Image(img)) => {
                 ensure!(
                     img.header.slot_base_addr == target_slot_base,
-                    "wrong slot: this image is linked for 0x{:08x} but the board's inactive (target) slot is at 0x{target_slot_base:08x}. Send the other variant (H7-Prototype.slotA/slotB.launchcore.img) or use the .h7fw package.",
+                    "wrong slot: this image is linked for 0x{:08x} but the board's inactive (target) slot is at 0x{target_slot_base:08x}. Send the other variant (H7-Prototype.slotA/slotB.launchcore.img) or use the .seds package.",
                     img.header.slot_base_addr
                 );
                 Ok(SelectedImage::app(img))
             }
-            (UpdateKind::Application, Self::Bundle(_)) => {
-                bail!("a .lcbundle is a bootloader update; it cannot be sent as an application image")
-            }
+            (UpdateKind::Application, Self::Bundle(b)) => match b.app()? {
+                Some(img) => Self::Image(img).select(kind, target_slot_base),
+                None => bail!("this .lcbundle carries only a bootloader"),
+            },
+            (UpdateKind::Bootloader, Self::Bundle(b)) if b.header.app_size != 0 => Ok(SelectedImage::bundle(&b.with_app(None)?)),
             (UpdateKind::Bootloader, Self::Bundle(b)) => Ok(SelectedImage::bundle(b)),
+            (UpdateKind::Combined, Self::Bundle(b)) => {
+                let img = b.app()?.ok_or_else(|| anyhow!("this .lcbundle carries only a bootloader"))?;
+                // Checks the slot.
+                Self::Image(img.clone()).select(UpdateKind::Application, target_slot_base)?;
+                Ok(SelectedImage::combined(b, &img))
+            }
+            (UpdateKind::Combined, Self::Package(p)) => {
+                let b = p.bundle.as_ref().ok_or_else(|| anyhow!("package has no bootloader_bundle"))?;
+                self.select(UpdateKind::Application, target_slot_base)?;
+                let img = p.image_for_base(target_slot_base).expect("selected above");
+                Ok(SelectedImage::combined(&b.with_app(Some(img))?, img))
+            }
+            (UpdateKind::Combined, Self::Image(_)) => {
+                bail!("a .launchcore.img is only an application; a combined update needs a .seds or a combined .lcbundle")
+            }
             (UpdateKind::Bootloader, Self::Package(p)) => p
                 .bundle
                 .as_ref()
@@ -523,8 +648,10 @@ pub struct SelectedImage {
     pub kind: UpdateKind,
     pub bytes: Vec<u8>,
     pub description: String,
-    /// Packed app version (application) or bootloader version (bundle).
+    /// Packed app version, or the bootloader version when only that is sent.
     pub version: u32,
+    /// The bootloader version, when one is sent.
+    pub bootloader_version: Option<u32>,
     pub slot_base: Option<u32>,
 }
 
@@ -535,6 +662,7 @@ impl SelectedImage {
             bytes: img.bytes.clone(),
             description: img.describe(),
             version: img.header.packed_version(),
+            bootloader_version: None,
             slot_base: Some(img.header.slot_base_addr),
         }
     }
@@ -544,12 +672,16 @@ impl SelectedImage {
             bytes: b.bytes.clone(),
             description: b.describe(),
             version: b.header.bootloader_version,
+            bootloader_version: Some(b.header.bootloader_version),
             slot_base: None,
         }
     }
+    fn combined(b: &LaunchCoreBundle, img: &LaunchCoreImage) -> Self {
+        Self { kind: UpdateKind::Combined, bytes: b.bytes.clone(), description: b.describe(), bootloader_version: Some(b.header.bootloader_version), ..Self::app(img) }
+    }
     pub fn version_string(&self) -> String {
         match self.kind {
-            UpdateKind::Application => format_packed_version(self.version),
+            UpdateKind::Application | UpdateKind::Combined => format_packed_version(self.version),
             UpdateKind::Bootloader => self.version.to_string(),
         }
     }
@@ -616,7 +748,7 @@ pub fn build_test_bundle(bootloader_version: u32, bootloader: &[u8]) -> Vec<u8> 
     h
 }
 
-/// Build a `.h7fw` package (ZIP) from members, computing sha256 entries.
+/// Build a `.seds` package (ZIP) from members, computing sha256 entries.
 pub fn build_test_package(
     app_version: &str,
     slot_a: (&[u8], u32),
@@ -741,6 +873,34 @@ mod tests {
         assert_eq!(src.select(UpdateKind::Application, A).unwrap().bytes, ia);
         assert!(src.select(UpdateKind::Application, 0x9200_0000).is_err());
         assert_eq!(src.select(UpdateKind::Bootloader, 0).unwrap().bytes, bundle);
+    }
+
+    #[test]
+    fn combined_bundles() {
+        let ia = build_test_image(A, [1, 2, 3, 0], &payload(500), 0x200);
+        let ib = build_test_image(B, [1, 2, 3, 0], &payload(500), 0x200);
+        let bundle = build_test_bundle(5, &payload(300));
+        let src = FirmwareSource::from_bytes(build_test_package("1.2.3", (&ia, A), (&ib, B), Some(&bundle))).unwrap();
+        assert!(src.offers(UpdateKind::Combined));
+        let sent = src.select(UpdateKind::Combined, B).unwrap();
+        assert_eq!((sent.slot_base, sent.bootloader_version), (Some(B), Some(5)));
+        assert!(src.select(UpdateKind::Combined, 0x9200_0000).is_err());
+
+        // The same file, opened on its own, offers all three.
+        let one = FirmwareSource::from_bytes(sent.bytes.clone()).unwrap();
+        assert_eq!(one.default_kind(), UpdateKind::Combined);
+        assert_eq!(one.select(UpdateKind::Combined, B).unwrap().bytes, sent.bytes);
+        assert_eq!(one.select(UpdateKind::Application, B).unwrap().bytes, ib);
+        assert_eq!(one.select(UpdateKind::Bootloader, B).unwrap().bytes, bundle);
+        assert!(one.select(UpdateKind::Combined, A).unwrap_err().to_string().contains("wrong slot"));
+
+        let mut bad = sent.bytes;
+        let n = bad.len();
+        bad[n - 1] ^= 1;
+        assert!(FirmwareSource::from_bytes(bad).is_err());
+        assert!(!FirmwareSource::from_bytes(ia).unwrap().offers(UpdateKind::Combined));
+        let only_boot = FirmwareSource::from_bytes(bundle).unwrap();
+        assert!(!only_boot.offers(UpdateKind::Combined) && !only_boot.offers(UpdateKind::Application));
     }
 
     #[test]

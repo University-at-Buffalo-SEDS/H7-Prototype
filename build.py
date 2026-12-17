@@ -26,8 +26,8 @@ build unless `launchcore_keys.py remember` stored it in the OS password store.
 
 Examples
   ./build.py build                          # Debug build, everything
-  ./build.py build --release --app-version 1.2.0 --encryption
-  ./build.py build --flight --encryption --app-version 1.3.0   # docs/flight-keys.md
+  ./build.py build --release --app-version 1.2.0
+  ./build.py build --flight --app-version 1.3.0   # docs/flight-keys.md
   ./build.py flash --flight --provision-e2e e2e-h7-prototype   # + the vehicle's E2E key
   ./build.py flash --dry-run                # print every SWD/LCRP step, touch nothing
   ./build.py hwtest --all --run             # test the board itself before the main firmware
@@ -77,16 +77,20 @@ from lc_formats import FormatError, parse_image_header  # noqa: E402
 PROJECT = "H7-Prototype"
 BOOTLOADER_BIN = f"{PROJECT}Bootloader.bin"
 BOOTLOADER_ELF = f"{PROJECT}Bootloader.elf"
+BOOTLOADER_HEX = f"{PROJECT}Bootloader.hex"  # for SWD: first stage + both bootloader copies
 APP_ELF = f"{PROJECT}.elf"
 APP_SLOT_B_ELF = f"{PROJECT}-slotB.elf"
 SLOT_A_IMAGE = f"{PROJECT}.slotA.launchcore.img"
 SLOT_B_IMAGE = f"{PROJECT}.slotB.launchcore.img"
 BOOTLOADER_BUNDLE = f"{PROJECT}.bootloader.lcbundle"
-PACKAGE = f"{PROJECT}.h7fw"
-ARTIFACTS = (BOOTLOADER_ELF, BOOTLOADER_BIN, APP_ELF, APP_SLOT_B_ELF, SLOT_A_IMAGE,
+PACKAGE = f"{PROJECT}.seds"
+ARTIFACTS = (BOOTLOADER_ELF, BOOTLOADER_BIN, BOOTLOADER_HEX, APP_ELF, APP_SLOT_B_ELF, SLOT_A_IMAGE,
              SLOT_B_IMAGE, BOOTLOADER_BUNDLE, PACKAGE)
 
 DEVICE_ID = stlink.STM32H735_DEVICE_ID
+# The software reset also frees a processor that hangs on a memory that does not
+# answer; without it the programmer cannot stop it ("DEV_TARGET_NOT_HALTED").
+SWD_CONNECT = "port=SWD mode=NORMAL reset=SWrst"
 CUBECLT_GCC_GLOB = "/opt/ST/STM32CubeCLT_*/GNU-tools-for-STM32/bin"
 UI_BINARY = REPO_ROOT / "ui" / "target" / "release" / ("h7-ui.exe" if os.name == "nt" else "h7-ui")
 
@@ -233,7 +237,7 @@ def load_board_layout(path: Optional[Path] = None) -> BoardLayout:
 @dataclass
 class BuildOptions:
     build_type: str = "Debug"
-    encryption: bool = False
+    encryption: bool = True
     key_file: Optional[Path] = None
     app_version: Optional[str] = None
     bootloader_version: Optional[int] = None
@@ -241,6 +245,7 @@ class BuildOptions:
     public_keys: list = field(default_factory=list)  # .pub files; empty: CMake default
     sign: Optional[bool] = None              # None: Debug unsigned, Release/flight signed
     sedsnet_ref: str = "main"
+    launchcore: Optional[Path] = None        # local checkout; None: the pinned release (or the cached choice)
     watchdog: bool = True
     test_crash_after_ms: int = 0
     generator: str = "Ninja"
@@ -297,7 +302,7 @@ def options_from_args(args: argparse.Namespace) -> BuildOptions:
         raise FriendlyError("--test-crash-after-ms makes a rollback test image; never in a flight build")
     key_file = _abs(getattr(args, "key_file", None))
     if key_file is not None and not getattr(args, "encryption", False):
-        raise FriendlyError("--key-file only applies with --encryption")
+        raise FriendlyError("--key-file does nothing with --no-encryption")
     sign = getattr(args, "sign", None)
     if getattr(args, "flight", False):
         if sign is False:
@@ -315,6 +320,7 @@ def options_from_args(args: argparse.Namespace) -> BuildOptions:
         public_keys=[_abs(path) for path in (getattr(args, "public_key", None) or [])],
         sign=sign,
         sedsnet_ref=getattr(args, "sedsnet_ref", None) or "main",
+        launchcore=getattr(args, "launchcore", None),
         watchdog=not getattr(args, "no_watchdog", False),
         generator=getattr(args, "generator", "Ninja") or "Ninja",
         toolchain=_abs(getattr(args, "toolchain", None)),
@@ -349,6 +355,9 @@ def configure_command(opts: BuildOptions) -> list[str]:
         f"-DPython3_EXECUTABLE={sys.executable}",
     ]
     # Unset options keep CMake's default (or the value already in the cache).
+    if opts.launchcore is not None:
+        path = "" if str(opts.launchcore) == "pinned" else opts.launchcore
+        cmd.append(f"-DFETCHCONTENT_SOURCE_DIR_SEDSLAUNCHCORE={path}")
     if opts.key_file is not None:
         cmd.append(f"-DH7_ENCRYPTION_KEY_FILE={opts.key_file}")
     if opts.app_version is not None:
@@ -378,6 +387,15 @@ def ensure_toolchain_on_path(ui: UI, env: Optional[dict] = None) -> None:
                         "STM32CubeCLT (expected under /opt/ST/STM32CubeCLT_*/GNU-tools-for-STM32/bin).")
 
 
+def launchcore_choice(text: str) -> Path:
+    if text == "pinned":
+        return Path(text)
+    path = Path(text).expanduser().resolve()
+    if not (path / "cmake" / "launchcore_stm32.cmake").is_file():
+        raise argparse.ArgumentTypeError(f"{path} is not a LaunchCore checkout")
+    return path
+
+
 def cache_value(build_dir: Path, key: str) -> Optional[str]:
     cache = build_dir / "CMakeCache.txt"
     if not cache.is_file():
@@ -397,11 +415,14 @@ def check_flight_options(ui: UI, opts: BuildOptions) -> None:
     if not opts.signing:
         raise FriendlyError("A flight build is always signed.")
     if not opts.encryption:
-        ui.say("warn", "Flight build without --encryption: the SEDSnet link is not end-to-end encrypted.")
+        ui.say("warn", "Flight build with --no-encryption: the SEDSnet link is not end-to-end encrypted.")
 
 
 def launchcore_dir(build_dir: Path) -> Path:
-    """LaunchCore checkout CMake fetched into this build directory."""
+    """The LaunchCore this build uses: --launchcore, or the one CMake fetched."""
+    local = cache_value(build_dir, "FETCHCONTENT_SOURCE_DIR_SEDSLAUNCHCORE")
+    if local:
+        return Path(local)
     return build_dir / "_deps" / "sedslaunchcore-src"
 
 
@@ -554,9 +575,20 @@ def resolve_vcp_port(explicit: Optional[str], comports=None) -> str:
     return ports[0]
 
 
+USB_PORT = "usb"  # the port value that stands for the bootloader's own USB port
+
+
 def recovery_port(args: argparse.Namespace, dry_run: bool = False) -> Optional[str]:
     """Where the bootloader and the hardware tests talk to us: "swd" (any ST-Link,
-    the default) or a serial device wired to USART2."""
+    the default), "usb" (the board's USB-C port, bootloader only) or a serial device
+    wired to USART2."""
+    if args.link == "usb":
+        if args.port:
+            raise FriendlyError("--link usb finds the board by itself; leave --port out (it is for USART2).")
+        if not dry_run and not pyserial_available():
+            raise FriendlyError("pyserial is missing: run without --no-venv (build.py installs it into .venv), "
+                                "or python3 -m pip install pyserial")
+        return USB_PORT
     if args.port or args.link == "uart":
         return args.port if dry_run else resolve_vcp_port(args.port)
     if not dry_run and swd_link.find_openocd() is None:
@@ -579,7 +611,7 @@ def flash_profile(build_dir: Path, layout: BoardLayout, connect: str, base: Opti
     profile.update({
         "device_id": f"0x{DEVICE_ID:03X}",
         "programmer": {**profile.get("programmer", {}), "connect": connect},
-        "bootloader": {"file": str(build_dir / BOOTLOADER_BIN), "address": f"0x{layout.flash_base:08X}",
+        "bootloader": {"file": str(build_dir / BOOTLOADER_HEX), "address": f"0x{layout.flash_base:08X}",
                        "max_size": f"0x{layout.bootloader_size:X}"},
         "erase_sectors": list(layout.metadata_sectors),
         "persist_sectors": list(layout.persist_sectors),
@@ -618,10 +650,12 @@ def flash_command(build_dir: Path, profile_path: Path, args: argparse.Namespace,
                   port: Optional[str], cli: Optional[str]) -> list[str]:
     tool = launchcore_tool(build_dir, "launchcore_flash.py")
     start = [str(REPO_ROOT / "tools" / "flash_swd.py"), str(tool.parent), args.stm32prog_connect] \
-        if port == swd_link.PORT else [str(tool)]
+        if port == swd_link.PORT else \
+        [str(REPO_ROOT / "tools" / "flash_usb.py"), str(tool.parent), str(UI_BINARY) if UI_BINARY.is_file() else "-"] \
+        if port == USB_PORT else [str(tool)]
     cmd = [sys.executable, *start,
            "--profile", str(profile_path), "--stage", stages, "--wait", f"{args.wait:g}"]
-    if port and port != swd_link.PORT:
+    if port and port not in (swd_link.PORT, USB_PORT):
         cmd += ["--port", port]
     if cli:
         cmd += ["--programmer-cli", cli]
@@ -686,6 +720,7 @@ def do_flash(ui: UI, args: argparse.Namespace) -> None:
             "- Make sure the bootloader is flashed: ./build.py flash --stage bootloader\n"
             + ("- Check the ST-Link's SWD wires (P6: 2 SWDIO, 3 SWCLK; P5: 3 GND), and that no other program "
                "(CubeIDE, a GDB server) uses it.\n" if port == swd_link.PORT else
+               "- Check the USB-C data cable on J12, and that h7-ui is closed.\n" if port == USB_PORT else
                "- Check that the serial adapter is wired to the board's USART2 header (P5/P6) and that no "
                "other program (serial monitor) has the port open.\n") +
             "- Retry with --manual-reset and press RESET when prompted.\n"
@@ -799,12 +834,13 @@ def do_hwtest(ui: UI, args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 def ota_command(ui_binary: Path, port: str, package: Path, encrypt: bool,
-                key_file: Optional[Path], bootloader: bool = False) -> list[str]:
+                key_file: Optional[Path], part: Optional[str] = None) -> list[str]:
+    """part: "bootloader" or "combined"; the application by itself when None."""
     cmd = [str(ui_binary), "ota", "--port", port, str(package)]
-    if bootloader:
-        cmd.append("--bootloader")
-    if encrypt:
-        cmd.append("--encrypt")
+    if part:
+        cmd.append(f"--{part}")
+    if not encrypt:
+        cmd.append("--no-encrypt")
     if key_file is not None:
         cmd += ["--key-file", str(key_file)]
     return cmd
@@ -834,10 +870,7 @@ def do_ota(ui: UI, args: argparse.Namespace) -> None:
     if key_file is not None and not key_file.is_file():
         raise FriendlyError(f"--key-file {key_file} does not exist")
     binary = ensure_ui_binary(ui)
-    if args.bootloader:
-        ui.say("warn", "Bootloader update: keep the ST-Link attached and the supply stable "
-                       "(docs/bringup.md, step g).")
-    run(ui, ota_command(binary, args.port, package, args.encrypt, key_file, args.bootloader),
+    run(ui, ota_command(binary, args.port, package, args.encrypt, key_file, args.part),
         what="h7-ui ota")
     ui.say("ok", "OTA finished.")
 
@@ -1030,8 +1063,9 @@ def add_mode(sp: argparse.ArgumentParser) -> None:
 
 def add_build_options(sp: argparse.ArgumentParser) -> None:
     add_mode(sp)
-    sp.add_argument("--encryption", action="store_true",
-                    help="Enable end-to-end encryption (H7_ENABLE_ENCRYPTION=ON).")
+    sp.add_argument("--encryption", action=argparse.BooleanOptionalAction, default=True,
+                    help="End-to-end encryption (H7_ENABLE_ENCRYPTION), on by default. h7-ui must have the same "
+                         "setting: its option is --no-encrypt.")
     sp.add_argument("--key-file", help="Development E2E key compiled in as the fallback for boards without "
                                        "a provisioned key (default config/dev_e2e.key; refused with --flight).")
     sp.add_argument("--app-version", help="Application version M.m.p (default 1.0.0).")
@@ -1050,6 +1084,9 @@ def add_build_options(sp: argparse.ArgumentParser) -> None:
                          "(default: LaunchCore's keys/seds-signing.pub).")
     sp.add_argument("--sedsnet-ref", choices=["main", "dev"], default="main",
                     help="SEDSnet branch (default main).")
+    sp.add_argument("--launchcore", type=launchcore_choice, metavar="DIR",
+                    help="Build with a local LaunchCore checkout instead of the pinned release. Stays in "
+                         "effect for this build directory; 'pinned' goes back.")
     sp.add_argument("--no-watchdog", action="store_true",
                     help="Disable the board watchdog (diagnostic builds).")
     sp.add_argument("--test-crash-after-ms", type=int, metavar="MS",
@@ -1086,9 +1123,10 @@ def make_parser() -> argparse.ArgumentParser:
                    help="Do not bind the provisioning record to this MCU's UID.")
     f.add_argument("--dry-run", action="store_true",
                    help="Print every programmer command and LCRP step; touch nothing.")
-    f.add_argument("--link", choices=["swd", "uart"], default="swd",
+    f.add_argument("--link", choices=["swd", "usb", "uart"], default="swd",
                    help="swd (default): everything over the ST-Link's SWD pins, needs OpenOCD. "
-                        "uart: USART2 through an ST-Link V3 VCP.")
+                        "usb: the app through the bootloader's own USB port (J12); fastest, and with "
+                        "--stage app no ST-Link. uart: USART2 through an ST-Link V3 VCP.")
     f.add_argument("--port", help="Serial device on USART2; implies --link uart.")
     persist = f.add_mutually_exclusive_group()
     persist.add_argument("--erase-persist", action="store_true",
@@ -1097,8 +1135,8 @@ def make_parser() -> argparse.ArgumentParser:
                          help="Keep the persistent store (default).")
     f.add_argument("--stm32prog-cli", help="STM32_Programmer_CLI path "
                                            "(default: $STM32_PROGRAMMER_CLI, PATH, standard installs).")
-    f.add_argument("--stm32prog-connect", default="port=SWD",
-                   help="STM32_Programmer_CLI -c arguments (default \"port=SWD\").")
+    f.add_argument("--stm32prog-connect", default=SWD_CONNECT,
+                   help=f"STM32_Programmer_CLI -c arguments (default \"{SWD_CONNECT}\").")
     f.add_argument("--no-build", action="store_true", help="Flash the existing build without rebuilding.")
     f.add_argument("--wait", type=float, default=30.0,
                    help="Seconds to wait for the bootloader's recovery prompt (default 30).")
@@ -1145,17 +1183,24 @@ def make_parser() -> argparse.ArgumentParser:
     h.add_argument("--manual-reset", action="store_true", help="Press RESET by hand instead of an SWD reset.")
     h.add_argument("--stm32prog-cli", help="STM32_Programmer_CLI path "
                                            "(default: $STM32_PROGRAMMER_CLI, PATH, standard installs).")
-    h.add_argument("--stm32prog-connect", default="port=SWD",
-                   help="STM32_Programmer_CLI -c arguments (default \"port=SWD\").")
+    h.add_argument("--stm32prog-connect", default=SWD_CONNECT,
+                   help=f"STM32_Programmer_CLI -c arguments (default \"{SWD_CONNECT}\").")
 
     o = sub.add_parser("ota", help="USB OTA through the h7-ui tool.")
     add_mode(o)
     o.add_argument("--port", required=True, help="Board USB CDC device.")
     o.add_argument("file", nargs="?", help=f"Package (default build/<Debug|Release>/{PACKAGE}).")
-    o.add_argument("--encrypt", action="store_true", help="Encrypt the OTA session.")
+    o.add_argument("--encrypt", action=argparse.BooleanOptionalAction, default=True,
+                   help="Encrypt the OTA session (default); --no-encrypt for firmware built with --no-encryption.")
     o.add_argument("--key-file", help="Encryption key file passed to h7-ui.")
-    o.add_argument("--bootloader", action="store_true",
-                   help="Install the package's bootloader bundle instead of the application.")
+    part = o.add_mutually_exclusive_group()
+    part.add_argument("--bootloader", dest="part", action="store_const", const="bootloader",
+                      help="Install only the bootloader. Without one of these options the board gets what it "
+                           "needs: the application, and the bootloader when the package has a newer one.")
+    part.add_argument("--application", dest="part", action="store_const", const="application",
+                      help="Install only the application.")
+    part.add_argument("--combined", dest="part", action="store_const", const="combined",
+                      help="Install both in one transfer (what happens anyway when both are needed).")
 
     c = sub.add_parser("clean", help="Remove build/ (or only build/Debug|Release).")
     add_mode(c)

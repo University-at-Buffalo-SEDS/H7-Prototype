@@ -7,17 +7,26 @@ typedef struct {
     GPIO_TypeDef *port;
     uint16_t pin;
     const char *name;
+    const char *pulldown;
 } led_t;
 
 static const led_t s_leds[HWT_LED_COUNT] = {
-    {LED1_GPIO_Port, LED1_Pin, "LED1 = D2 red"},    {LED2_GPIO_Port, LED2_Pin, "LED2 = D2 green"},
-    {LED3_GPIO_Port, LED3_Pin, "LED3 = D2 blue"},   {LED4_GPIO_Port, LED4_Pin, "LED4 = D11 red"},
-    {LED5_GPIO_Port, LED5_Pin, "LED5 = D11 green"}, {LED6_GPIO_Port, LED6_Pin, "LED6 = D11 blue"},
-    {LED7_GPIO_Port, LED7_Pin, "LED7 = D12 red"},   {LED8_GPIO_Port, LED8_Pin, "LED8 = D12 green"},
-    {LED9_GPIO_Port, LED9_Pin, "LED9 = D12 blue"},
+    {LED1_GPIO_Port, LED1_Pin, "LED1 = D2 red", "R44"},
+    {LED2_GPIO_Port, LED2_Pin, "LED2 = D2 green", "R50"},
+    {LED3_GPIO_Port, LED3_Pin, "LED3 = D2 blue", "R56"},
+    {LED4_GPIO_Port, LED4_Pin, "LED4 = D11 red", "R45"},
+    {LED5_GPIO_Port, LED5_Pin, "LED5 = D11 green", "R51"},
+    {LED6_GPIO_Port, LED6_Pin, "LED6 = D11 blue", "R57"},
+    {LED7_GPIO_Port, LED7_Pin, "LED7 = D12 red", "R46"},
+    {LED8_GPIO_Port, LED8_Pin, "LED8 = D12 green", "R52"},
+    {LED9_GPIO_Port, LED9_Pin, "LED9 = D12 blue", "R58"},
 };
 
 #define PWM_STEP_HZ 25600u /* 128 steps: 200 Hz */
+#define UNICORN_LAPS 5u
+#define RANDOM_STEP_MS 50u
+#define RANDOM_MS 30000u
+#define PWM_PERIOD_MS 5u
 #define ALIVE_LIMIT_MS 10000u /* the longest silent step is a 6 s sector erase */
 
 static volatile hwt_led_mode_t s_mode;
@@ -25,7 +34,7 @@ static volatile uint8_t s_duty[HWT_LED_COUNT];
 
 void TIM7_IRQHandler(void)
 {
-    static uint32_t step;
+    static uint32_t step, alive_seen, periods;
     TIM7->SR = 0u;
     const uint32_t now = HAL_GetTick();
     if (step == 0u) {
@@ -35,8 +44,12 @@ void TIM7_IRQHandler(void)
             for (unsigned i = 0; i < HWT_LED_COUNT; ++i) s_duty[i] = duty[i];
         }
         /* Not fed when a test stops making progress; a stalled bus stops this
-         * interrupt as well. */
-        if (now - g_hwt_alive_ms < ALIVE_LIMIT_MS) IWDG1->KR = 0xAAAAu;
+         * interrupt as well. Timed in PWM periods and not with HAL_GetTick(),
+         * which stands still when the processor is stuck in an interrupt. */
+        const uint32_t alive = g_hwt_alive_ms;
+        periods = alive == alive_seen ? periods + 1u : 0u;
+        alive_seen = alive;
+        if (periods < ALIVE_LIMIT_MS / PWM_PERIOD_MS) IWDG1->KR = 0xAAAAu;
     }
     for (unsigned i = 0; i < HWT_LED_COUNT; ++i)
         s_leds[i].port->BSRR = s_duty[i] > step ? (uint32_t)s_leds[i].pin : (uint32_t)s_leds[i].pin << 16;
@@ -100,8 +113,10 @@ void test_leds_run(void)
         hwt_delay_us(50u);
         const bool drives = HAL_GPIO_ReadPin(s_leds[i].port, s_leds[i].pin) == GPIO_PIN_SET;
         HAL_GPIO_WritePin(s_leds[i].port, s_leds[i].pin, GPIO_PIN_RESET);
-        hwt_check(pulled_down && drives, "%s: gate pull-down %s, pin %s", s_leds[i].name,
-                  pulled_down ? "found" : "MISSING (open net?)", drives ? "drives high" : "STUCK LOW (short?)");
+        if (!drives) hwt_check(false, "%s: pin STUCK LOW (short?)", s_leds[i].name);
+        else if (pulled_down) hwt_check(true, "%s: gate pull-down %s found, pin drives high", s_leds[i].name, s_leds[i].pulldown);
+        else hwt_warn("%s: gate pull-down %s not felt (bad joint or wrong part); the LED works without it",
+                      s_leds[i].name, s_leds[i].pulldown);
     }
     hwt_leds_start();
 
@@ -113,4 +128,47 @@ void test_leds_run(void)
         hwt_doing("lit: %s", s_leds[i].name);
         HAL_Delay(700u);
     }
+
+    hwt_info("now all three LEDs together, fading up and down through every colour");
+    for (unsigned colour = 0; colour < HWT_COLOUR_COUNT; ++colour) {
+        hwt_doing("breathing: %s", hwt_colour_name(colour));
+        const uint32_t start = HAL_GetTick();
+        for (uint32_t ms = 0; ms < HWT_BREATH_MS; ms = HAL_GetTick() - start) {
+            uint8_t duty[HWT_LED_COUNT];
+            hwt_colour(colour, hwt_breath(ms, HWT_BREATH_MS), duty);
+            hwt_leds_set(duty);
+            HAL_Delay(4u);
+        }
+    }
+
+    hwt_info("unicorn vomit: all LEDs drift together through the whole colour wheel");
+    for (unsigned lap = 1; lap <= UNICORN_LAPS; ++lap) {
+        hwt_doing("unicorn vomit, lap %u of %u", lap, UNICORN_LAPS);
+        const uint32_t start = HAL_GetTick();
+        for (uint32_t ms = 0; ms < HWT_UNICORN_MS; ms = HAL_GetTick() - start) {
+            uint8_t duty[HWT_LED_COUNT];
+            hwt_unicorn(ms, duty);
+            hwt_leds_set(duty);
+            hwt_alive();
+            HAL_Delay(4u);
+        }
+    }
+
+    hwt_info("chaos: a new random colour on each LED every %u ms, for %u s", RANDOM_STEP_MS, RANDOM_MS / 1000u);
+    bool ok = true;
+    const uint32_t begin = HAL_GetTick();
+    for (uint32_t next = 0; ok && next < RANDOM_MS; next += RANDOM_STEP_MS) {
+        if (next % 5000u == 0u) hwt_doing("chaos, %u s left", (unsigned)(RANDOM_MS - next) / 1000u);
+        uint8_t duty[HWT_LED_COUNT];
+        for (unsigned led = 0; led < HWT_LED_COUNT / 3u; ++led) {
+            uint32_t random = 0u;
+            ok = ok && hwt_random(&random);
+            hwt_random_colour(random, &duty[3u * led]);
+        }
+        hwt_leds_set(duty);
+        hwt_alive();
+        while (HAL_GetTick() - begin < next + RANDOM_STEP_MS) {
+        }
+    }
+    hwt_check(ok, "RNG picked every colour");
 }

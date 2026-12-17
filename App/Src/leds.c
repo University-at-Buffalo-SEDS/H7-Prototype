@@ -19,6 +19,13 @@ static const led_pin_t k_led_pins[LEDS_COUNT] = {
     {LED7_GPIO_Port, LED7_Pin}, {LED8_GPIO_Port, LED8_Pin}, {LED9_GPIO_Port, LED9_Pin},
 };
 
+/* Fading patterns: bit-angle modulation from TIM5 (not in the IOC; free on this
+ * board). One period shows the eight bits of the duties, each for a time of its
+ * weight: 8 interrupts per 5.1 ms, and none while nothing fades. */
+#define PWM_UNIT_US 20u
+static volatile uint16_t s_plane[8]; /* LEDs that are on during bit n */
+static bool s_fading;
+
 /* Owned by the service thread. */
 static ledseq_t s_seq;
 static uint16_t s_shown_bits;
@@ -50,6 +57,52 @@ static void write_leds(uint16_t bits, uint16_t changed)
         if ((changed & (1u << i)) == 0u) continue;
         HAL_GPIO_WritePin(k_led_pins[i].port, k_led_pins[i].pin, (bits & (1u << i)) ? GPIO_PIN_SET : GPIO_PIN_RESET);
     }
+}
+
+void TIM5_IRQHandler(void)
+{
+    static uint8_t bit;
+    TIM5->SR = 0u;
+    if ((TIM5->CR1 & TIM_CR1_CEN) == 0u) return; /* stopped: the pins are not ours any more */
+    write_leds(s_plane[bit], LEDSEQ_LED_MASK);
+    bit = (uint8_t)((bit + 1u) % 8u);
+    TIM5->ARR = (PWM_UNIT_US << bit) - 1u; /* preloaded: the length of the next bit */
+}
+
+static void fade_start(void)
+{
+    __HAL_RCC_TIM5_CLK_ENABLE();
+    /* APB1 timers run at twice PCLK1 when APB1 is divided. */
+    const uint32_t pclk = HAL_RCC_GetPCLK1Freq();
+    const uint32_t clk = (RCC->D2CFGR & RCC_D2CFGR_D2PPRE1_2) != 0u ? 2u * pclk : pclk;
+    TIM5->CR1 = TIM_CR1_ARPE | TIM_CR1_URS;
+    TIM5->PSC = clk / 1000000u - 1u;
+    TIM5->ARR = PWM_UNIT_US - 1u;
+    TIM5->EGR = TIM_EGR_UG;
+    TIM5->SR = 0u;
+    TIM5->DIER = TIM_DIER_UIE;
+    HAL_NVIC_SetPriority(TIM5_IRQn, 8u, 0u); /* after capture, SD and USB */
+    HAL_NVIC_EnableIRQ(TIM5_IRQn);
+    TIM5->CR1 |= TIM_CR1_CEN;
+}
+
+static void fade_stop(void)
+{
+    HAL_NVIC_DisableIRQ(TIM5_IRQn);
+    TIM5->CR1 = 0u;
+    TIM5->SR = 0u;
+    HAL_NVIC_ClearPendingIRQ(TIM5_IRQn);
+}
+
+static void fade_show(const uint8_t duty[LEDSEQ_LED_COUNT])
+{
+    uint16_t plane[8] = {0};
+    for (unsigned i = 0; i < LEDS_COUNT; ++i)
+        for (unsigned b = 0; b < 8u; ++b)
+            if ((duty[i] >> b) & 1u) plane[b] |= (uint16_t)(1u << i);
+    const uint32_t pm = irq_save();
+    for (unsigned b = 0; b < 8u; ++b) s_plane[b] = plane[b];
+    irq_restore(pm);
 }
 
 static void publish_state(void)
@@ -116,9 +169,21 @@ void leds_service(uint32_t now_ms)
     if (set_mask) ledseq_set(&s_seq, set_mask, set_values);
 
     uint16_t bits = ledseq_tick(&s_seq, now_ms);
-    /* leds_set may have driven pins directly: re-assert everything it touched. */
-    uint16_t changed = (uint16_t)((bits ^ s_shown_bits) | set_mask);
-    if (changed) write_leds(bits, changed);
+    uint8_t duty[LEDSEQ_LED_COUNT];
+    if (ledseq_duty(&s_seq, now_ms, duty)) {
+        fade_show(duty);
+        if (!s_fading) fade_start();
+        s_fading = true;
+    } else {
+        /* leds_set may have driven pins directly: re-assert everything it touched. */
+        uint16_t changed = (uint16_t)((bits ^ s_shown_bits) | set_mask);
+        if (s_fading) {
+            fade_stop();
+            s_fading = false;
+            changed = LEDSEQ_LED_MASK;
+        }
+        if (changed) write_leds(bits, changed);
+    }
     s_shown_bits = bits;
     publish_state();
 }

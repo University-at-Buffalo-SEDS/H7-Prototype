@@ -400,7 +400,7 @@ az = {
     "USBD_CDCACM_EPIN_ADDR": "1",
     "FileXCcFileOoSystemJjFileXJjCore": "true",
     "InterfacesCcFileOoSystemJjFileXOoSDOointerface": "true",
-    "FX_APP_MEM_POOL_SIZE": "8*1024",
+    "FX_APP_MEM_POOL_SIZE": "12*1024",
     "FILEX_APPLICATION_THREAD_STACK_SIZE": "8192",
     "FX_SD_GLUE_FUNCTION_IMPLEMENTATION": "HAL_DMA_API",
     "SD_INSTANCE": "0",
@@ -417,10 +417,8 @@ kv(f"{AZ}_SwParameter", "".join(f"{k}\\:true;" for k in az if k.startswith(("Thr
 pin("PF14", "GPIO_Output", label="FLASH_RESETn",
     gpio={"PinState": "GPIO_PIN_SET", "GPIO_Speed": "GPIO_SPEED_FREQ_LOW"})
 pin("PB11", "GPIO_Input", label="FLASH_RSTOn", gpio={"GPIO_PuPd": "GPIO_NOPULL"})   # R32 pull-up
-pin("PD15", "GPXTI15", label="FLASH_INTn",
-    gpio={"GPIO_ModeDefaultEXTI": "GPIO_MODE_IT_FALLING"})  # R59 pull-up
-kv("SH.GPXTI15.0", "GPIO_EXTI15")
-kv("SH.GPXTI15.ConfNb", "1")
+# Rev A does not route INT# to the STM32 (net name mismatch), so PD15 would float.
+pin("PD15", "GPIO_Input", label="FLASH_INTn", gpio={"GPIO_PuPd": "GPIO_PULLUP"})
 pin("PD13", "GPIO_Output", label="RAM_RESETn",
     gpio={"PinState": "GPIO_PIN_SET", "GPIO_Speed": "GPIO_SPEED_FREQ_LOW"})
 
@@ -453,7 +451,6 @@ nvic = {
     "DMA1_Stream1_IRQn": "true\\:6\\:0\\:true\\:false\\:true\\:false\\:true\\:true\\:true",
     "DMA1_Stream2_IRQn": "true\\:6\\:0\\:true\\:false\\:true\\:false\\:true\\:true\\:true",
     "DMA1_Stream0_IRQn": "true\\:6\\:0\\:true\\:false\\:true\\:false\\:true\\:true\\:true",
-    "EXTI15_10_IRQn": "true\\:8\\:0\\:true\\:false\\:true\\:true\\:true\\:true\\:true",
 }
 for k, v in nvic.items():
     kv(f"NVIC.{k}", v)

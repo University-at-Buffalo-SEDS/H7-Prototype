@@ -11,7 +11,7 @@ cmake_minimum_required(VERSION 3.22)
 #   H7-Prototype-slotB.elf                application linked for HyperFlash slot B
 #   H7-Prototype.slot{A,B}.launchcore.img  LaunchCore images (XIP)
 #   H7-Prototype.bootloader.lcbundle       signed bootloader-update bundle
-#   H7-Prototype.h7fw                      OTA package (both slots + bundle)
+#   H7-Prototype.seds                      OTA package (both slots + bundle)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -28,11 +28,11 @@ find_package(Python3 COMPONENTS Interpreter REQUIRED)
 # ------------------------------------------------------------------ options
 option(ENABLE_BOARD_WATCHDOG "Start IWDG1 with task progress gating" ON)
 option(H7_FLIGHT_BUILD "Flight build: Release, signed, E2E key only from provisioning (docs/flight-keys.md)" OFF)
-option(H7_ENABLE_ENCRYPTION "SEDSnet end-to-end encryption (FORCE_ALL) with the HASH-accelerated provider" OFF)
+option(H7_ENABLE_ENCRYPTION "SEDSnet end-to-end encryption (FORCE_ALL) with the HASH-accelerated provider" ON)
 set(H7_ENCRYPTION_KEY_FILE "${CMAKE_SOURCE_DIR}/config/dev_e2e.key" CACHE FILEPATH
     "64 hex chars: development SEDSnet E2E key (key id 0x48370001), used only when the board has no provisioned key; never in flight builds")
 set(LAUNCHCORE_APP_VERSION "1.0.0" CACHE STRING "Application version (M.m.p) stored in the image header")
-set(H7_BOOTLOADER_VERSION "3" CACHE STRING "LaunchCore bootloader version (must increase for OTA bootloader updates)")
+set(H7_BOOTLOADER_VERSION "5" CACHE STRING "LaunchCore bootloader version (must increase for OTA bootloader updates)")
 # LaunchCore 3.0 signing (docs/flight-keys.md). Debug builds a no-sign bench
 # bootloader and unsigned images; Release and flight builds a signing bootloader
 # and sign the slot images and the bootloader bundle (one passphrase prompt per

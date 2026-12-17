@@ -14,7 +14,7 @@ name = "h7-ui"
 path = "src/main.rs"
 
 [dependencies]
-SEDSnet = "8.0.0"
+SEDSnet = "10.0.1"
 eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui_plot = "0.34"
 serialport = { version = "4", default-features = false }

@@ -80,7 +80,8 @@ class FirmwareSources(unittest.TestCase):
         what CubeMX sets up for the bootloader and the application."""
         source = (HW / "Src" / "test_memory.c").read_text()
         octospi = (REPO_ROOT / "Core" / "Src" / "octospi.c").read_text()
-        define = lambda name: int(re.search(rf"#define {name} (\d+)u", source).group(1))
+        bus = "".join((REPO_ROOT / "Bootloader" / f).read_text() for f in ("memory_bus.h", "memory_bus.c"))
+        define = lambda name: int(re.search(rf"#define {name} (\d+)u", source + bus).group(1))
         kernel = {"D1HCLK": 260000, "PLL2": 200000}
         steps = [(int(khz), src, int(div)) for khz, src, div in
                  re.findall(r"\{(\d+)u, RCC_OSPICLKSOURCE_(\w+), (\d+)u\}", source)]
@@ -90,7 +91,8 @@ class FirmwareSources(unittest.TestCase):
         self.assertEqual(steps[-1][0], 100000)
         self.assertEqual(re.findall(r"OspiClockSelection = RCC_OSPICLKSOURCE_(\w+);", octospi), ["D1HCLK"] * 2)
         self.assertEqual(re.findall(r"ClockPrescaler = (\d+);", octospi), [str(steps[define("FIRMWARE_STEP")][2])] * 2)
-        self.assertEqual(steps[define("FIRMWARE_STEP")][0], define("FIRMWARE_KHZ"))
+        self.assertEqual(steps[define("FIRMWARE_STEP")][0], define("MEMORY_BUS_KHZ"))
+        self.assertEqual(steps[define("FAST_STEP")], (define("MEMORY_BUS_FAST_KHZ"), "D1HCLK", define("FAST_PRESCALER")))
         self.assertIn(f"hospi2.Init.Refresh = {define('RAM_REFRESH')};", octospi)
         self.assertIn(f"hospi1.Init.ChipSelectHighTime = {define('FLASH_CSHT')};", octospi)
 
@@ -225,7 +227,51 @@ class LiveView(unittest.TestCase):
         report, now = self.play(fail=True)
         self.assertIn("failed: ram; skipped: sd", self.text(report, now))
         self.assertIn("suspect data lines: DQ3", self.text(report, now))
-        self.assertIn("data lines (walking 1 and 0): 8 bad words", "\n".join(hwtest_tui.summary(report)))
+        self.assertIn("data lines (walking 1 and 0): 56 good, 8 bad words", "\n".join(hwtest_tui.summary(report)))
+
+    def test_warning_is_shown_and_does_not_fail(self):
+        report = hwtest_tui.Report(["flash"], 0.0)
+        for line in ("HWTEST START: H7 Prototype hardware test, 1 test(s): flash", "[flash] HyperFlash",
+                     "  warn  INT#: pull-up not felt at the pin; the flash works without it", "[flash] PASS (9 ms)",
+                     "HWTEST RESULT: PASS (1 passed, 0 failed, 0 skipped)"):
+            report.feed(line, 1.0)
+        self.assertEqual((report.verdict, report.find("flash").state), ("PASS", "PASS"))
+        self.assertIn("!  INT#: pull-up not felt", self.text(report, 1.0, hwtest_tui.View("flash")))
+        self.assertIn("warning: INT#: pull-up not felt", "\n".join(hwtest_tui.summary(report)))
+
+    def test_good_and_bad_reads_are_added_up(self):
+        report, now = self.play(until="[flash]")
+        ram = report.find("ram")
+        self.assertEqual((ram.good, ram.bad), (4 * 2097152 + 64 + 3 * 16777216 - 912, 912))
+        shown = self.text(report, now, hwtest_tui.View("ram"))
+        self.assertIn(f"{ram.good:,} good", shown)
+        self.assertIn("912 bad", shown)
+        self.assertIn("99.99", shown)  # never rounded up to 100%
+        report, now = self.play(fail=True)
+        self.assertIn("8,388,664 good, 8 bad", "\n".join(hwtest_tui.summary(report)))
+
+    def test_log_scrolls_with_the_arrow_keys_and_stays_put(self):
+        import curses
+        report = hwtest_tui.Report(["h7"], 0.0)
+        report.feed("HWTEST START: H7 Prototype hardware test, 1 test(s): h7", 0.0)
+        for i in range(100):
+            report.feed(f"line {i:03}", 1.0)
+        view = hwtest_tui.View(show_log=True)
+        self.assertIn("line 099", self.text(report, 1.0, view))
+        for _ in range(5):
+            hwtest_tui.press(curses, curses.KEY_UP, report, view)
+        shown = self.text(report, 1.0, view)
+        self.assertTrue(view.show_log)
+        self.assertIn("line 094", shown)
+        self.assertNotIn("line 095", shown)
+        report.feed("one more", 2.0)  # new text does not move what is being read
+        shown = self.text(report, 2.0, view)
+        self.assertIn("line 094", shown)
+        self.assertNotIn("line 095", shown)
+        hwtest_tui.press(curses, ord("g"), report, view)
+        self.assertIn("HWTEST START", self.text(report, 2.0, view))
+        hwtest_tui.press(curses, ord("G"), report, view)
+        self.assertIn("one more", self.text(report, 2.0, view))
 
     def test_every_size_scroll_and_glyph_set_draws(self):
         for stop in ("HWTEST START", "[rtc]", "86.6 MHz", "HWTEST RESULT"):
@@ -270,7 +316,7 @@ class Command(unittest.TestCase):
             self.assertEqual(code, expected)
         self.assertEqual(ran[2][0], "/cli")
         self.assertEqual(ran[2][-2:], ["0x08000000", "-v"])  # the monitor resets, once it is listening
-        self.assertEqual(monitor.call_args.args[1], ["/cli", "-c", "port=SWD", "-rst"])
+        self.assertEqual(monitor.call_args.args[1], ["/cli", "-c", *build.SWD_CONNECT.split(), "-rst"])
         with mock.patch.object(build.hwtest_tui, "available", return_value=True):
             self.assertTrue(self.run_cmd("--leds", "--run")[2].call_args.kwargs["tui"])
             self.assertFalse(self.run_cmd("--leds", "--run", "--no-tui")[2].call_args.kwargs["tui"])

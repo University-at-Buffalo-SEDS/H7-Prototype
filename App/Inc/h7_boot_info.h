@@ -18,4 +18,7 @@ bool h7_boot_hyperram_ok(void);
 bool h7_boot_hyperflash_ok(void);
 uint32_t h7_boot_reset_reason(void);
 uint32_t h7_boot_bootloader_version(void); /* 0 when unknown */
+/* 0: one bootloader in sector 0, without a first stage. Else 1 (copy A) or 2
+ * (copy B) runs, +4 while it is on trial. */
+uint8_t h7_boot_bootloader_copies(void);
 bool h7_boot_hyperbus_facts(launchcore_hyperbus_boot_facts_t *out);

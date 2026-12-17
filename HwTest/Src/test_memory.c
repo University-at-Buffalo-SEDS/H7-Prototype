@@ -3,6 +3,7 @@
 #include "hwtest.h"
 
 #include "launchcore/drivers/hyperbus.h"
+#include "memory_bus.h"
 #include "octospi.h"
 
 #include <stdio.h>
@@ -14,8 +15,8 @@
 /* ------------------------------------------------------------------ bus clock */
 
 /* Slowest first. 100 MHz is the most the STM32H735 allows on HyperBus (DS13312
- * table 82); the bootloader and the application use 52 MHz (CubeMX). Both
- * controllers share the kernel clock: HCLK (260 MHz) or PLL2R (200 MHz). */
+ * table 82). The firmware starts at 52 MHz (CubeMX) and goes to 86.6 MHz if the
+ * memory passes a trial (memory_bus.h). Both controllers share the kernel clock: HCLK (260 MHz) or PLL2R (200 MHz). */
 static const struct {
     uint32_t khz;
     uint32_t source;
@@ -27,35 +28,14 @@ static const struct {
     {100000u, RCC_OSPICLKSOURCE_PLL2, 2u},
 };
 #define STEP_COUNT (sizeof(s_steps) / sizeof(s_steps[0]))
-#define FIRMWARE_KHZ 52000u
+#define FIRMWARE_KHZ MEMORY_BUS_KHZ
 #define FIRMWARE_STEP 3u
-#define RAM_REFRESH 200u /* hospi2.Init.Refresh: 3.8 us at 52 MHz (the chip allows CS# low for 4 us) */
-#define FLASH_CSHT 2u    /* hospi1.Init.ChipSelectHighTime at 52 MHz */
+#define FAST_STEP 5u /* MEMORY_BUS_FAST_KHZ */
 
-/* Only the clock and the times that are counted in it change; latency, sampling
- * and drive stay as the firmware has them. Nothing may access the memory. */
+/* Latency and drive stay as the firmware has them. Nothing may access the memory. */
 static void bus_clock(OCTOSPI_TypeDef *o, unsigned step)
 {
-    const uint32_t khz = s_steps[step].khz;
-    if ((o->CR & OCTOSPI_CR_FMODE) == OCTOSPI_CR_FMODE || (o->SR & OCTOSPI_SR_BUSY) != 0u) {
-        o->CR |= OCTOSPI_CR_ABORT;
-        while ((o->CR & OCTOSPI_CR_ABORT) != 0u) {
-        }
-    }
-    while ((o->SR & OCTOSPI_SR_BUSY) != 0u) {
-    }
-    o->CR &= ~OCTOSPI_CR_EN;
-    __HAL_RCC_OSPI_CONFIG(s_steps[step].source);
-    if (o == OCTOSPI2) {
-        o->DCR4 = RAM_REFRESH * khz / FIRMWARE_KHZ;
-    } else {
-        const uint32_t csht = khz <= FIRMWARE_KHZ ? FLASH_CSHT : (FLASH_CSHT * khz + FIRMWARE_KHZ - 1u) / FIRMWARE_KHZ;
-        MODIFY_REG(o->DCR1, OCTOSPI_DCR1_CSHT, (csht - 1u) << OCTOSPI_DCR1_CSHT_Pos);
-    }
-    MODIFY_REG(o->DCR2, OCTOSPI_DCR2_PRESCALER, (s_steps[step].prescaler - 1u) << OCTOSPI_DCR2_PRESCALER_Pos);
-    while ((o->SR & OCTOSPI_SR_BUSY) != 0u) {
-    }
-    o->CR |= OCTOSPI_CR_EN;
+    memory_bus_clock(o, s_steps[step].source, s_steps[step].prescaler, s_steps[step].khz);
 }
 
 /* One line per step. Up to the firmware's clock a failure fails the test;
@@ -64,12 +44,20 @@ static bool step_result(unsigned step, bool ok, const char *detail)
 {
     const uint32_t khz = s_steps[step].khz;
     if (ok || step <= FIRMWARE_STEP)
-        hwt_check(ok, HWT_MHZ_FMT "%s: %s", HWT_MHZ(khz), step == FIRMWARE_STEP ? " (firmware)" : "", detail);
+        hwt_check(ok, HWT_MHZ_FMT "%s: %s", HWT_MHZ(khz),
+                  step == FIRMWARE_STEP ? " (firmware, safe)" : step == FAST_STEP ? " (firmware, fast)" : "", detail);
     else
         hwt_info("LIMIT: " HWT_MHZ_FMT " does not work: %s", HWT_MHZ(khz), detail);
     if (ok) hwt_sweep_passed(khz);
     hwt_sweep_step(0u, false);
     return ok;
+}
+
+/* The trial the bootloader runs at every start. */
+static void firmware_clock(uint32_t khz)
+{
+    if (khz == MEMORY_BUS_FAST_KHZ) hwt_check(true, "the firmware will use " HWT_MHZ_FMT, HWT_MHZ(khz));
+    else hwt_warn("the firmware will stay at " HWT_MHZ_FMT ": the fast clock did not pass its trial", HWT_MHZ(khz));
 }
 
 /* ------------------------------------------------------------------ HyperRAM */
@@ -97,14 +85,21 @@ static void ram_buses(void)
             if (got != v) hwt_fault_note(&data, RAM_BASE, v, got);
         }
     }
+    data.checked = 64u;
     hwt_check_faults(&data, true, "data lines (walking 1 and 0)");
 
     for (uint32_t off = 4u; off < RAM_BYTES; off <<= 1) w[off / 4u] = hwt_pattern(off);
     w[0] = hwt_pattern(0u);
     __DSB();
     for (uint32_t off = 4u; off < RAM_BYTES; off <<= 1)
-        if (w[off / 4u] != hwt_pattern(off)) hwt_fault_note(&addr, RAM_BASE + off, hwt_pattern(off), w[off / 4u]);
-    if (w[0] != hwt_pattern(0u)) hwt_fault_note(&addr, RAM_BASE, hwt_pattern(0u), w[0]);
+    {
+        const uint32_t got = w[off / 4u];
+        addr.checked++;
+        if (got != hwt_pattern(off)) hwt_fault_note(&addr, RAM_BASE + off, hwt_pattern(off), got);
+    }
+    const uint32_t first = w[0];
+    addr.checked++;
+    if (first != hwt_pattern(0u)) hwt_fault_note(&addr, RAM_BASE, hwt_pattern(0u), first);
     hwt_check_faults(&addr, true, "address bits (one cell per bit)");
 
     volatile uint8_t *const b = (volatile uint8_t *)RAM_BASE;
@@ -116,6 +111,7 @@ static void ram_buses(void)
         const uint32_t expected = ~(0xFFu << (8u * lane)), got = w[0];
         if (got != expected) hwt_fault_note(&bytes, RAM_BASE, expected, got);
     }
+    bytes.checked = 4u;
     hwt_check_faults(&bytes, true, "byte writes (RWDS masking)");
 }
 
@@ -134,6 +130,7 @@ static void ram_verify(hwt_fault_t *f, bool invert, uint32_t from, uint32_t byte
 {
     const volatile uint32_t *const w = (const volatile uint32_t *)RAM_BASE;
     const uint32_t x = invert ? 0xFFFFFFFFu : 0u;
+    f->checked += bytes / 4u;
     for (uint32_t i = from / 4u; i < (from + bytes) / 4u; ++i) {
         const uint32_t expected = hwt_pattern(4u * i) ^ x, got = w[i];
         if (got != expected) hwt_fault_note(f, RAM_BASE + 4u * i, expected, got);
@@ -158,7 +155,7 @@ static hb_status_t ram_start(unsigned step)
 
 static bool ram_step(unsigned step)
 {
-    char detail[96];
+    char detail[120];
     const bool headroom = step > FIRMWARE_STEP, invert = (step & 1u) != 0u;
     const uint32_t khz = s_steps[step].khz;
     hwt_doing(HWT_MHZ_FMT ": chip reset, configuration, quick memory test", HWT_MHZ(khz));
@@ -185,8 +182,8 @@ static bool ram_step(unsigned step)
     ram_verify(&f, invert, 0u, part);
     if (!headroom) ram_verify(&f, invert, RAM_BYTES - part, part);
     const uint32_t t2 = HAL_GetTick(), bytes = headroom ? part : 2u * part;
-    (void)snprintf(detail, sizeof(detail), "%lu MiB, %lu bad words, write %lu MB/s, read %lu MB/s",
-                   (unsigned long)(bytes >> 20), (unsigned long)f.errors, mb_per_s(bytes, write_ms),
+    (void)snprintf(detail, sizeof(detail), "%lu MiB, " HWT_WORDS_FMT ", write %lu MB/s, read %lu MB/s",
+                   (unsigned long)(bytes >> 20), HWT_WORDS(&f), mb_per_s(bytes, write_ms),
                    mb_per_s(bytes, t2 - t1));
     const bool ok = step_result(step, f.errors == 0u, detail);
     hwt_fault_details(&f, true);
@@ -224,6 +221,7 @@ void test_ram_run(void)
     hb_cycle_counter_init();
     MX_OCTOSPI2_Init();
     if (!hwt_check(hwt_mx_ok(), "OCTOSPI2 controller initialises")) return;
+    memory_bus_read_delay(OCTOSPI2, FIRMWARE_KHZ);
     hwt_info("if the board resets here, the RAM does not answer at all (no RWDS strobe)");
     if (!hwt_clock_ok()) {
         /* The steps assume 520 MHz. Still test it, at whatever HCLK / 5 is. */
@@ -241,8 +239,9 @@ void test_ram_run(void)
         ram_buses();
         hwt_map_hyperram(true);
         ok = ram_full();
-        hwt_info("faster than the firmware, to find the limit (a watchdog reset here is not a fault):");
+        hwt_info("faster, to find the limit (a watchdog reset here is not a fault):");
         for (unsigned step = FIRMWARE_STEP + 1u; ok && step < STEP_COUNT; ++step) ok = ram_step(step);
+        if (ram_start(FIRMWARE_STEP) == HB_OK) firmware_clock(memory_bus_ram_speed_up());
     }
     hwt_unmap_hyperram();
     bus_clock(OCTOSPI2, FIRMWARE_STEP);
@@ -264,7 +263,7 @@ static uint32_t flash_word(uint32_t offset)
 /* Compares the test sector with the pattern (or with blank). */
 static hwt_fault_t flash_compare(bool blank, uint32_t x)
 {
-    hwt_fault_t f = {0};
+    hwt_fault_t f = {.checked = FLASH_SECTOR / 4u};
     hb_flash_enter_mmap();
     for (uint32_t off = FLASH_TEST_OFFSET; off < FLASH_TEST_OFFSET + FLASH_SECTOR; off += 4u) {
         const uint32_t expected = blank ? 0xFFFFFFFFu : hwt_pattern(off) ^ x, got = flash_word(off);
@@ -301,14 +300,6 @@ static void flash_aliases(uint32_t x)
     hwt_check(aliased == 0u, "high address bits are distinct (aliased: 0x%08lX)", (unsigned long)aliased);
 }
 
-static void flash_reset(void)
-{
-    HAL_GPIO_WritePin(FLASH_RESETn_GPIO_Port, FLASH_RESETn_Pin, GPIO_PIN_RESET);
-    HAL_Delay(1u);
-    HAL_GPIO_WritePin(FLASH_RESETn_GPIO_Port, FLASH_RESETn_Pin, GPIO_PIN_SET);
-    HAL_Delay(5u);
-}
-
 static uint32_t flash_step_xor(unsigned step)
 {
     return (step & 1u) != 0u ? 0xFFFFFFFFu : 0u; /* every bit is programmed both ways */
@@ -316,13 +307,13 @@ static uint32_t flash_step_xor(unsigned step)
 
 static bool flash_step(unsigned step)
 {
-    char detail[96];
+    char detail[120];
     const uint32_t x = flash_step_xor(step), khz = s_steps[step].khz;
     hwt_doing(HWT_MHZ_FMT ": chip reset, ID%s", HWT_MHZ(khz), step > 0u ? ", reading what the slower step wrote" : "");
     hwt_sweep_step(khz, step > FIRMWARE_STEP);
     hb_flash_exit_mmap();
     bus_clock(OCTOSPI1, step);
-    flash_reset();
+    (void)memory_flash_start();
     if (hb_flash_probe(NULL) != HB_OK) return step_result(step, false, "the chip does not answer with its ID");
     if (step == 0u)
         hwt_info("ID 0x%04X 0x%04X 0x%04X, %s latency, status 0x%04X", g_hb_flash.id[0], g_hb_flash.id[1],
@@ -332,7 +323,7 @@ static bool flash_step(unsigned step)
     hwt_fault_t f = {0};
     if (step > 0u) f = flash_compare(false, flash_step_xor(step - 1u));
     if (f.errors != 0u) {
-        (void)snprintf(detail, sizeof(detail), "reading the previous data: %lu bad words", (unsigned long)f.errors);
+        (void)snprintf(detail, sizeof(detail), "reading the previous data: " HWT_WORDS_FMT, HWT_WORDS(&f));
         const bool ok = step_result(step, false, detail);
         hwt_fault_details(&f, true);
         return ok;
@@ -356,24 +347,58 @@ static bool flash_step(unsigned step)
         hwt_doing(HWT_MHZ_FMT ": reading it back", HWT_MHZ(khz));
         f = flash_compare(false, x);
     }
-    (void)snprintf(detail, sizeof(detail), "erase %lu ms%s, program %lu ms (status %d), %lu bad words",
+    (void)snprintf(detail, sizeof(detail), "erase %lu ms%s, program %lu ms (status %d), " HWT_WORDS_FMT,
                    (unsigned long)(t1 - t0), blank ? "" : " but NOT BLANK", (unsigned long)(t3 - t2), (int)st,
-                   (unsigned long)f.errors);
+                   HWT_WORDS(&f));
     const bool ok = step_result(step, blank && st == HB_OK && f.errors == 0u, detail);
     hwt_fault_details(&f, true);
     return ok;
 }
 
+/* An open-drain output of the flash with a 10 k pull-up on the board. With that
+ * it stays high against the MCU's ~40 k pull-down. */
+static void flash_open_drain(GPIO_TypeDef *port, uint32_t pin, const char *name, const char *no_pull_up, bool needed)
+{
+    GPIO_InitTypeDef g = {.Pin = pin, .Mode = GPIO_MODE_INPUT, .Pull = GPIO_PULLUP, .Speed = GPIO_SPEED_FREQ_LOW};
+    HAL_GPIO_Init(port, &g);
+    hwt_delay_us(100u);
+    const bool up = HAL_GPIO_ReadPin(port, pin) == GPIO_PIN_SET;
+    g.Pull = GPIO_PULLDOWN;
+    HAL_GPIO_Init(port, &g);
+    hwt_delay_us(100u);
+    const bool held = HAL_GPIO_ReadPin(port, pin) == GPIO_PIN_SET;
+    g.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(port, &g);
+    const char *const level = !up ? "LOW (held by the chip, or a short to GND)" : held ? "high (idle)"
+                                                                               : "pull-up not felt at the pin";
+    if (needed || (up && held)) hwt_check(up && held, "%s: %s", name, level);
+    else hwt_warn("%s: %s; the flash works without it", name, level);
+    if (up && !held) hwt_info("%s", no_pull_up);
+}
+
 void test_flash_run(void)
 {
-    flash_reset();
-    hwt_check(HAL_GPIO_ReadPin(FLASH_RSTOn_GPIO_Port, FLASH_RSTOn_Pin) == GPIO_PIN_SET, "RSTO# is high (chip out of reset)");
-    hwt_check(HAL_GPIO_ReadPin(FLASH_INTn_GPIO_Port, FLASH_INTn_Pin) == GPIO_PIN_SET, "INT# is high (idle)");
-
     hwt_map_hyperflash();
     hb_cycle_counter_init();
     MX_OCTOSPI1_Init();
     if (!hwt_check(hwt_mx_ok(), "OCTOSPI1 controller initialises")) return;
+    memory_bus_read_delay(OCTOSPI1, FIRMWARE_KHZ);
+    const memory_flash_state_t state = memory_flash_start();
+    flash_open_drain(FLASH_RSTOn_GPIO_Port, FLASH_RSTOn_Pin, "RSTO#",
+                     "bad joint at R32 or under U1, or a wrong part", true);
+    flash_open_drain(FLASH_INTn_GPIO_Port, FLASH_INTn_Pin, "INT#",
+                     "expected on rev A: FLASH_INT# is not routed to the STM32 (PD15)", false);
+    if (state == MEMORY_FLASH_NO_SPI) hwt_info("no answer in SPI mode: a part that starts in HyperBus mode, or a dead chip");
+    if (state == MEMORY_FLASH_SWITCHED || state == MEMORY_FLASH_SWITCH_FAILED)
+        hwt_check(state == MEMORY_FLASH_SWITCHED, "chip answers in SPI mode and switches to HyperBus");
+    const bool strobe = memory_flash_usable(state) || state == MEMORY_FLASH_SWITCH_FAILED;
+    if (!hwt_check(strobe, "data strobe DS (PC5) %s", strobe ? "is free" : state == MEMORY_FLASH_DS_LOW
+                   ? "is STUCK LOW" : "is STUCK HIGH")) {
+        hwt_info("short to %s: look under U1 (ball M7) and under IC1 (ball C3)", state == MEMORY_FLASH_DS_LOW ? "GND" : "3V3D");
+        hwt_info("nothing else is tested: every read waits for DS and would hang");
+        return;
+    }
+    if (state == MEMORY_FLASH_SWITCH_FAILED) return;
     hwt_info("if the board resets here, the flash does not answer at all (no DS strobe)");
     if (!hwt_clock_ok()) {
         hwt_skip("only the ID is checked: the 25 MHz oscillator is not running");
@@ -386,14 +411,23 @@ void test_flash_run(void)
     for (unsigned step = 0; ok && step <= FIRMWARE_STEP; ++step) ok = flash_step(step);
     if (!ok) return;
     flash_aliases(flash_step_xor(FIRMWARE_STEP));
-    hwt_info("faster than the firmware, to find the limit (a watchdog reset here is not a fault):");
+    hwt_info("faster, to find the limit (a watchdog reset here is not a fault):");
     for (unsigned step = FIRMWARE_STEP + 1u; ok && step < STEP_COUNT; ++step) ok = flash_step(step);
+
+    /* On the sector that still holds the pattern of the last step. */
+    bus_clock(OCTOSPI1, FIRMWARE_STEP);
+    (void)memory_flash_start();
+    if (hb_flash_probe(NULL) == HB_OK) {
+        hb_flash_enter_mmap();
+        firmware_clock(memory_bus_flash_speed_up(FLASH_TEST_OFFSET, FLASH_TEST_OFFSET + FLASH_SECTOR / 2u));
+        hb_flash_exit_mmap();
+    }
 
     /* Leave it blank, at the firmware's clock. */
     hwt_doing("back to the firmware's clock, erasing the test sector");
     hb_flash_exit_mmap();
     bus_clock(OCTOSPI1, FIRMWARE_STEP);
-    flash_reset();
+    (void)memory_flash_start();
     hwt_check(hb_flash_probe(NULL) == HB_OK && hb_flash_erase_sector_blocking(FLASH_TEST_OFFSET) == HB_OK,
               "back at the firmware's clock, test sector erased");
 }

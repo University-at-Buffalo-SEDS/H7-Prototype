@@ -24,14 +24,16 @@ HEAD_RE = re.compile(r"\[(\w+)\] (.*)")
 END_RE = re.compile(r"(PASS|FAIL|SKIP) \((\d+) ms\)$")
 SUMMARY_RE = re.compile(r"  (\w+) +(PASS|FAIL|SKIP|NOT RUN)( \([^)]*\))?(?:, passed up to (.+))?$")
 LIVE_RE = re.compile(r"(adc|dac|LEDs): ")
-STEPS = {"  ok    ": "ok", "  FAIL  ": "fail", "  skip  ": "skip", "  ..    ": "doing", "  --    ": "info"}
+WORDS_RE = re.compile(r"(\d+) good, (\d+) bad words")
+STEPS = {"  ok    ": "ok", "  FAIL  ": "fail", "  skip  ": "skip", "  warn  ": "warn", "  ..    ": "doing", "  --    ": "info"}
 SILENCE_S = 6.0  # nothing received for this long: say what to check
+STUCK_S = 30.0  # the watchdog resets a hung board after about 14 s
 LIVE_LINES = 3
 
 
 @dataclass
 class Step:
-    kind: str  # ok | fail | skip | doing | info | limit
+    kind: str  # ok | fail | skip | warn | doing | info | limit
     text: str
     start: float
     seconds: Optional[float] = None  # of a "doing" step, once something followed it
@@ -48,9 +50,15 @@ class Test:
     seconds: Optional[float] = None
     top_clock: str = ""
     hung: bool = False
+    good: int = 0  # memory words that read back right and wrong, all steps together
+    bad: int = 0
 
     def add(self, kind: str, text: str, now: float) -> None:
         self.settle(now)
+        words = WORDS_RE.search(text)
+        if words:
+            self.good += int(words.group(1))
+            self.bad += int(words.group(2))
         self.steps.append(Step(kind, text, now))
 
     def settle(self, now: float) -> None:
@@ -115,6 +123,7 @@ class Report:
                 self.current = None
             else:
                 test.what, test.state, test.start, test.steps = head.group(2), "running", now, []
+                test.good = test.bad = 0
                 self.current = test
         elif line[:8] in STEPS and self.current:
             self.step(self.current, STEPS[line[:8]], line[8:].strip(), now)
@@ -143,12 +152,12 @@ class Report:
 
 # ------------------------------------------------------------------ drawing
 
-UTF8 = {"ok": "✓", "fail": "✗", "skip": "–", "doing": "·", "info": " ", "limit": "▲", "waiting": "○",
+UTF8 = {"ok": "✓", "fail": "✗", "skip": "–", "warn": "!", "doing": "·", "info": " ", "limit": "▲", "waiting": "○",
         "spin": "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", "full": "█", "empty": "░", "rule": "─", "bar": "│", "up": "↑↓"}
-ASCII = {"ok": "+", "fail": "X", "skip": "-", "doing": ".", "info": " ", "limit": "^", "waiting": "o",
+ASCII = {"ok": "+", "fail": "X", "skip": "-", "warn": "!", "doing": ".", "info": " ", "limit": "^", "waiting": "o",
          "spin": "|/-\\", "full": "#", "empty": ".", "rule": "-", "bar": "|", "up": "up/down"}
 STATE_KIND = {"PASS": "ok", "FAIL": "fail", "SKIP": "skip"}
-STEP_STYLE = {"ok": "text", "fail": "fail", "skip": "skip", "doing": "dim", "info": "dim", "limit": "limit"}
+STEP_STYLE = {"ok": "text", "fail": "fail", "skip": "skip", "warn": "skip", "doing": "dim", "info": "dim", "limit": "limit"}
 LIST_WIDTH = 30
 MIN_SIZE = (64, 16)
 
@@ -161,7 +170,9 @@ class View:
     selected: Optional[str] = None  # None: follow the running test
     scroll: int = 0                 # lines up from the end of the steps
     show_log: bool = False
-    max_scroll: int = 0             # set by frame()
+    max_scroll: int = 0             # set by frame(), like the next three
+    page: int = 10
+    log_length: int = 0
     shown: str = ""                 # test in the right half, set by frame()
 
 
@@ -242,6 +253,17 @@ def step_rows(test: Test, width: int, glyphs: dict, now: float) -> list[Row]:
     return rows
 
 
+def words_row(test: Test) -> Row:
+    """Memory reads of the whole test so far, good and bad."""
+    total = test.good + test.bad
+    if not total:
+        return []
+    share = 100 * test.good / total
+    percent = "100%" if not test.bad else f"{min(share, 99.9999):.4f}%"
+    return [("reads  ", "dim"), (f"{test.good:,} good", "ok"), ("   ", "dim"),
+            (f"{test.bad:,} bad", "fail" if test.bad else "dim"), (f"   {percent} good", "dim")]
+
+
 def headline(report: Report, glyphs: dict, now: float, notice: str) -> Row:
     """What happens now, or how it ended."""
     if report.verdict:
@@ -288,7 +310,8 @@ def frame(report: Report, view: View, width: int, height: int, now: float, glyph
     if report.warning:
         bottom += [fit([(f" {part}", "skip")], width) for part in textwrap.wrap(report.warning, width - 2)[:2]]
     bottom += [fit([(f" {text}", "live")], width) for text in list(report.live.values())[-LIVE_LINES:]]
-    keys = f" {glyphs['up']} test   PgUp/PgDn scroll   f follow   l {'steps' if view.show_log else 'full log'}"
+    keys = (f" {glyphs['up']} scroll   b/space page   g/G start/end   l steps" if view.show_log else
+            f" {glyphs['up']} test   b/space scroll   f follow   l full log")
     bottom.append(fit([(keys + ("   r run again" if report.verdict else "") + "   q quit", "dim")], width))
 
     # ---- middle: tests on the left, steps of one on the right
@@ -308,11 +331,19 @@ def frame(report: Report, view: View, width: int, height: int, now: float, glyph
         title = [(f"{shown.name}  ", "title"), (f"{ {'running': 'running', 'waiting': 'to come'}.get(shown.state, shown.state)}  ", style),
                  (shown.what, "dim")]
         detail = step_rows(shown, right_width, glyphs, now) or [[("Not started yet.", "dim")]]
+    words = [] if view.show_log else words_row(shown)
     space = room - 2
+    if view.show_log:
+        if view.scroll:  # stay on the same lines while new ones arrive
+            view.scroll += len(detail) - view.log_length
+        view.log_length = len(detail)
+        if view.scroll:
+            title = title + [(f"   {min(view.scroll, max(len(detail) - space, 0))} lines below", "dim")]
+    view.page = max(space - 1, 1)
     view.max_scroll = max(len(detail) - space, 0)
     view.scroll = min(max(view.scroll, 0), view.max_scroll)
     first = max(len(detail) - space - view.scroll, 0)
-    right = [title, []] + detail[first:first + space]
+    right = [title, words] + detail[first:first + space]
 
     left, at = list_rows(report, view, glyphs, now)
     skip = min(max(at - room + 2, 0), max(len(left) - room, 0))
@@ -331,6 +362,9 @@ def summary(report: Report) -> list[str]:
         state = test.state if test.state in STATE_KIND else "NOT RUN"
         extra = f", passed up to {test.top_clock}" if test.top_clock else ""
         lines.append(f"  {test.name:<8} {state}{' (hung)' if test.hung and state == 'FAIL' else ''}{extra}")
+        if test.good + test.bad:
+            lines.append(f"             reads: {test.good:,} good, {test.bad:,} bad")
+        lines += [f"             warning: {step.text}" for step in test.steps if step.kind == "warn"]
         if state != "PASS":
             lines += [f"             {step.text}" for step in test.steps if step.kind in ("fail", "skip")]
     return lines
@@ -364,7 +398,7 @@ def run(port, names: list[str], reset: Callable[[], None], timeout: float, manua
         curses.curs_set(0)
         screen.nodelay(True)
         styles = make_styles(curses)
-        view, buffer = View(), b""
+        view, buffer, heard = View(), b"", clock()
         utf8 = "utf" in locale.getpreferredencoding(False).lower()
 
         def draw(notice: str = "") -> None:
@@ -388,6 +422,7 @@ def run(port, names: list[str], reset: Callable[[], None], timeout: float, manua
             *lines, buffer = buffer.split(b"\n")
             for raw in lines:
                 report.feed(raw.decode("ascii", "replace").rstrip("\r"), clock())
+                heard = clock()
 
             now, notice = clock(), ""
             if report.verdict is None:
@@ -397,13 +432,19 @@ def run(port, names: list[str], reset: Callable[[], None], timeout: float, manua
                     notice = ("Press the board's RESET button now." if manual_reset else
                               getattr(port, "silence_help",
                                       "Nothing from the board: check power on J13 and the serial wires on P5/P6."))
+                elif report.started is not None and now - heard > STUCK_S:
+                    notice = f"No news from the board for {now - heard:.0f} s. r resets it and starts again, q quits."
+            stuck = report.verdict is None and now - heard > STUCK_S
             key = screen.getch()
             while key != -1:
                 if key in (ord("q"), ord("Q")):
                     return
-                if key in (ord("r"), ord("R")) and report.verdict:
-                    port.write(b"r")
-                    report, view = Report([t.name for t in report.tests], clock()), View()
+                if key in (ord("r"), ord("R")) and (report.verdict or stuck):
+                    if stuck:
+                        reset()  # a stuck board does not read keys
+                    else:
+                        port.write(b"r")
+                    report, view, heard, stuck = Report([t.name for t in report.tests], clock()), View(), clock(), False
                     notice = ""
                 else:
                     press(curses, key, report, view)
@@ -420,14 +461,22 @@ def run(port, names: list[str], reset: Callable[[], None], timeout: float, manua
 
 def press(curses, key: int, report: Report, view: View) -> None:
     order = [t.name for state in (tuple(STATE_KIND), ("running",), ("waiting",)) for t in report.tests if t.state in state]
-    if key in (curses.KEY_UP, curses.KEY_DOWN, ord("k"), ord("j")):
+    if view.show_log and key in (curses.KEY_UP, ord("k")):
+        view.scroll = min(view.scroll + 1, view.max_scroll)  # the mouse wheel sends these keys too
+    elif view.show_log and key in (curses.KEY_DOWN, ord("j")):
+        view.scroll = max(view.scroll - 1, 0)
+    elif key in (curses.KEY_UP, curses.KEY_DOWN, ord("k"), ord("j")):
         at = order.index(view.shown) if view.shown in order else 0
         at += -1 if key in (curses.KEY_UP, ord("k")) else 1
         view.selected, view.scroll, view.show_log = order[min(max(at, 0), len(order) - 1)], 0, False
-    elif key == curses.KEY_PPAGE:
-        view.scroll += 10
-    elif key == curses.KEY_NPAGE:
-        view.scroll -= 10
+    elif key in (curses.KEY_PPAGE, ord("b")):
+        view.scroll = min(view.scroll + view.page, view.max_scroll)
+    elif key in (curses.KEY_NPAGE, ord(" ")):
+        view.scroll = max(view.scroll - view.page, 0)
+    elif key in (curses.KEY_HOME, ord("g")):
+        view.scroll = view.max_scroll
+    elif key in (curses.KEY_END, ord("G")):
+        view.scroll = 0
     elif key in (ord("f"), ord("F")):
         view.selected, view.scroll, view.show_log = None, 0, False
     elif key in (ord("l"), ord("L")):

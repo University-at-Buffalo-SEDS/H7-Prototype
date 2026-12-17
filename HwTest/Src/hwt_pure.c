@@ -45,6 +45,49 @@ static void fill(uint8_t duty[HWT_LED_COUNT], uint8_t r, uint8_t g, uint8_t b)
     }
 }
 
+static const struct {
+    const char *name;
+    uint8_t rgb; /* bit 0 red, bit 1 green, bit 2 blue */
+} s_colours[HWT_COLOUR_COUNT] = {{"red", 1u},  {"yellow", 3u},  {"green", 2u}, {"cyan", 6u},
+                                 {"blue", 4u}, {"magenta", 5u}, {"white", 7u}};
+
+const char *hwt_colour_name(unsigned colour)
+{
+    return s_colours[colour % HWT_COLOUR_COUNT].name;
+}
+
+void hwt_colour(unsigned colour, uint8_t level, uint8_t duty[HWT_LED_COUNT])
+{
+    const uint8_t rgb = s_colours[colour % HWT_COLOUR_COUNT].rgb;
+    fill(duty, (rgb & 1u) != 0u ? level : 0u, (rgb & 2u) != 0u ? level : 0u, (rgb & 4u) != 0u ? level : 0u);
+}
+
+void hwt_unicorn(uint32_t ms, uint8_t duty[HWT_LED_COUNT])
+{
+    const uint32_t turn = 6u * 256u; /* six ramps: red-yellow-green-cyan-blue-magenta-red */
+    const uint32_t hue = (ms % HWT_UNICORN_MS) * turn / HWT_UNICORN_MS;
+    uint8_t rgb[3];
+    for (unsigned i = 0; i < 3u; ++i) {
+        uint32_t d = (hue + turn - i * turn / 3u) % turn; /* from this channel's own colour */
+        if (d > turn / 2u) d = turn - d;
+        const uint32_t x = d <= 256u ? 256u : d < 512u ? 512u - d : 0u;
+        rgb[i] = (uint8_t)(x * x * HWT_LED_FULL / 65536u); /* squared so it looks even */
+    }
+    fill(duty, rgb[0], rgb[1], rgb[2]);
+}
+
+void hwt_random_colour(uint32_t random, uint8_t rgb[3])
+{
+    uint32_t top = 0u, low = 255u;
+    for (unsigned i = 0; i < 3u; ++i) {
+        rgb[i] = (uint8_t)(random >> (8u * i));
+        if (rgb[i] > top) top = rgb[i];
+        if (rgb[i] < low) low = rgb[i];
+    }
+    for (unsigned i = 0; i < 3u; ++i)
+        rgb[i] = (uint8_t)(top != low ? (rgb[i] - low) * HWT_LED_FULL / (top - low) : HWT_LED_FULL);
+}
+
 void hwt_led_effect(hwt_led_mode_t mode, uint32_t ms, uint8_t duty[HWT_LED_COUNT])
 {
     const uint8_t b = hwt_breath(ms, HWT_BREATH_MS);
@@ -53,12 +96,7 @@ void hwt_led_effect(hwt_led_mode_t mode, uint32_t ms, uint8_t duty[HWT_LED_COUNT
     case HWT_LED_PASS: fill(duty, 0u, b, 0u); break;
     case HWT_LED_FAIL: fill(duty, (ms / 125u) % 2u ? 0u : HWT_LED_FULL, 0u, 0u); break;
     case HWT_LED_INCOMPLETE: fill(duty, b, (uint8_t)(b / 3u), 0u); break;
-    case HWT_LED_RGB_BREATH: {
-        const uint32_t colour = (ms / HWT_BREATH_MS) % 4u;
-        fill(duty, colour == 0u || colour == 3u ? b : 0u, colour == 1u || colour == 3u ? b : 0u,
-             colour >= 2u ? b : 0u);
-        break;
-    }
+    case HWT_LED_UNICORN: hwt_unicorn(ms, duty); break;
     case HWT_LED_MANUAL:
     default: break;
     }

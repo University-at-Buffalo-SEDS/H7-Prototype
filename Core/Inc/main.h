@@ -111,7 +111,6 @@ void Error_Handler(void);
 #define OSC_IN_GPIO_Port GPIOH
 #define FLASH_INTn_Pin GPIO_PIN_15
 #define FLASH_INTn_GPIO_Port GPIOD
-#define FLASH_INTn_EXTI_IRQn EXTI15_10_IRQn
 #define LED8_Pin GPIO_PIN_15
 #define LED8_GPIO_Port GPIOB
 #define LED3_Pin GPIO_PIN_14

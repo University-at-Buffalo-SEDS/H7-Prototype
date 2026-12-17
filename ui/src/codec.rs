@@ -133,7 +133,9 @@ pub mod status_flags {
     pub const ENCRYPTION_ON: u8 = 1 << 4;
     pub const HYPERRAM_OK: u8 = 1 << 5;
     pub const HYPERFLASH_OK: u8 = 1 << 6;
-    pub const NAMES: [(u8, &str); 7] = [
+    /// A first stage and two bootloader copies (bootloader 5 and newer).
+    pub const TWO_BOOTLOADERS: u8 = 1 << 7;
+    pub const NAMES: [(u8, &str); 8] = [
         (BOOT_PENDING_CONFIRM, "boot pending confirm"),
         (SD_PRESENT, "SD present"),
         (SD_MOUNTED, "SD mounted"),
@@ -141,6 +143,7 @@ pub mod status_flags {
         (ENCRYPTION_ON, "SEDSnet encryption"),
         (HYPERRAM_OK, "HyperRAM OK"),
         (HYPERFLASH_OK, "HyperFlash OK"),
+        (TWO_BOOTLOADERS, "two bootloader copies"),
     ];
 }
 
@@ -425,7 +428,8 @@ pub fn led_mode_name(m: u8) -> &'static str {
 pub struct LedState {
     pub mode: u8,
     pub pattern_id: u8,
-    pub reserved: u8,
+    /// Percent; None from firmware that cannot dim.
+    pub brightness: Option<u8>,
     pub led_bits: u16,
     pub step_index: u16,
     pub loops_done: u32,
@@ -440,7 +444,7 @@ impl LedState {
         Ok(Self {
             mode: r.u8(),
             pattern_id: r.u8(),
-            reserved: r.u8(),
+            brightness: r.u8().checked_sub(1),
             led_bits: r.u16(),
             step_index: r.u16(),
             loops_done: r.u32(),
@@ -448,7 +452,7 @@ impl LedState {
     }
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Wr::default();
-        w.u8(PAYLOAD_VERSION).u8(self.mode).u8(self.pattern_id).u8(self.reserved);
+        w.u8(PAYLOAD_VERSION).u8(self.mode).u8(self.pattern_id).u8(self.brightness.map_or(0, |p| p + 1));
         w.u16(self.led_bits).u16(self.step_index).u32(self.loops_done);
         w.done()
     }
@@ -756,8 +760,15 @@ pub const LED_COUNT: usize = 9;
 pub const LED_MAX_STEPS: usize = 64;
 pub const LED_ALL_MASK: u16 = (1 << LED_COUNT) - 1;
 
-pub const LED_PATTERNS: [(u8, &str); 5] =
-    [(0, "chase"), (1, "blink all"), (2, "RGB cycle"), (3, "heartbeat"), (4, "binary counter")];
+pub const LED_PATTERNS: [(u8, &str); 7] = [
+    (0, "chase"),
+    (1, "blink all"),
+    (2, "RGB cycle"),
+    (3, "heartbeat"),
+    (4, "binary counter"),
+    (5, "breathe"),
+    (6, "unicorn vomit"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -766,6 +777,8 @@ pub enum LedOp {
     PlaySequence = 1,
     PlayPattern = 2,
     Stop = 3,
+    Brightness = 4,
+    Colour = 5,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -799,6 +812,14 @@ impl LedCommand {
     }
     pub fn stop() -> Self {
         Self { op: LedOp::Stop, mask: 0, values: 0, pattern_id: 0, repeat: 0, period_ms: 0, steps: vec![] }
+    }
+    /// One colour for the RGB LEDs in `mask`.
+    pub fn colour(mask: u16, [r, g, b]: [u8; 3]) -> Self {
+        Self { op: LedOp::Colour, mask, values: u16::from_le_bytes([r, g]), pattern_id: b, ..Self::stop() }
+    }
+    /// 0 to 100 percent, for everything the LEDs show.
+    pub fn brightness(percent: u8) -> Self {
+        Self { op: LedOp::Brightness, values: percent.min(100).into(), ..Self::stop() }
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, String> {
@@ -834,6 +855,8 @@ impl LedCommand {
             1 => LedOp::PlaySequence,
             2 => LedOp::PlayPattern,
             3 => LedOp::Stop,
+            4 => LedOp::Brightness,
+            5 => LedOp::Colour,
             o => return Err(CodecError::Invalid(format!("bad LED op {o}"))),
         };
         let mask = r.u16();
@@ -1108,14 +1131,17 @@ mod tests {
 
     #[test]
     fn led_state_layout() {
-        let b = [1u8, 2, 3, 0, 0xFF, 0x01, 5, 0, 9, 0, 0, 0];
+        let b = [1u8, 2, 3, 51, 0xFF, 0x01, 5, 0, 9, 0, 0, 0];
         let s = LedState::decode(&b).unwrap();
         assert_eq!(s.mode, 2);
         assert_eq!(s.pattern_id, 3);
         assert_eq!(s.led_bits, 0x1FF);
         assert_eq!(s.step_index, 5);
         assert_eq!(s.loops_done, 9);
+        assert_eq!(s.brightness, Some(50));
         assert_eq!(s.encode(), b);
+        let old = LedState::decode(&[1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        assert_eq!(old.brightness, None);
     }
 
     #[test]
@@ -1209,9 +1235,12 @@ mod tests {
         assert_eq!(&b[12..20], &[1, 0, 100, 0, 0, 1, 0xF4, 1]);
         assert_eq!(LedCommand::decode(&b).unwrap(), seq);
         assert_eq!(LedCommand::stop().encode().unwrap()[1], 3);
+        assert_eq!(LedCommand::colour(0x038, [1, 2, 3]).encode().unwrap(), [1, 5, 0x38, 0, 1, 2, 3, 0, 0, 0, 0, 0]);
+        assert_eq!(LedCommand::brightness(40).encode().unwrap(), [1, 4, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0]);
         assert!(LedCommand::sequence(vec![LedStep::default(); 65], 0).encode().is_err());
         assert!(LedCommand::sequence(vec![LedStep::default(); 64], 0).encode().unwrap().len() == 12 + 256);
-        assert!(LedCommand::pattern(5, 0, 0).encode().is_err());
+        assert_eq!(LedCommand::pattern(6, 0, 0).encode().unwrap()[6], 6);
+        assert!(LedCommand::pattern(7, 0, 0).encode().is_err());
     }
 
     #[test]

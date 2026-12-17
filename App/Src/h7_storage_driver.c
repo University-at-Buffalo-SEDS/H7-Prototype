@@ -2,8 +2,8 @@
  * Application LaunchCore storage: the same memory map as the bootloader
  * (Bootloader/board_config.h), composed by LaunchCore's routing driver.
  *
- *   internal flash  metadata x2, persistent store, bootloader staging,
- *                   provisioning record (read only here)
+ *   internal flash  metadata x2, persistent store, the bootloader copy that
+ *                   does not run, provisioning record (read only here)
  *                   launchcore_stm32h7_flash_storage_driver (a different
  *                   device from the one we execute from: plain code is fine)
  *   HyperFlash      slot A/B, written while executing in place from the other
@@ -20,7 +20,9 @@
 #include "board_config.h"
 #include "h7_boot_info.h"
 #include "h7_storage.h"
+#include "launchcore/bootloader_copies.h"
 #include "launchcore/drivers/hyperbus.h"
+#include "launchcore/first_stage.h"
 #include "launchcore/drivers/stm32h7_flash.h"
 #include "launchcore/storage.h"
 #include "launchcore/storage_route.h"
@@ -30,7 +32,9 @@
 
 #include <stddef.h>
 
-static const launchcore_storage_layout_t layout = {
+/* The bootloader staging area depends on which copy runs: set in
+ * h7_storage_driver_register(). */
+static launchcore_storage_layout_t layout = {
     .slot_a_base = BOARD_SLOT_A_BASE,
     .slot_a_size = BOARD_SLOT_A_SIZE,
     .slot_b_base = BOARD_SLOT_B_BASE,
@@ -136,11 +140,12 @@ static void feed_watchdog(void)
     IWDG1->KR = 0xAAAAu;
 }
 
-static const launchcore_region_t internal_writable[] = {
+static launchcore_region_t internal_writable[] = {
+    {BOARD_BOOTLOADER_STAGING_BASE, 0u}, /* the copy that does not run */
+    {BOARD_BOOTLOADER_STAGING_BASE, 0u}, /* the running copy: only its CONFIRMED mark */
     {BOARD_METADATA0_BASE, BOARD_METADATA_BYTES},
     {BOARD_METADATA1_BASE, BOARD_METADATA_BYTES},
     {BOARD_PERSIST_BASE, BOARD_PERSIST_SIZE},
-    {BOARD_BOOTLOADER_STAGING_BASE, BOARD_BOOTLOADER_STAGING_SIZE},
 };
 
 static const launchcore_stm32h7_flash_config_t internal_cfg = {
@@ -185,6 +190,15 @@ static const launchcore_storage_route_table_t route_table = {
 
 bool h7_storage_driver_register(void)
 {
+    const int running = launchcore_bootloader_copies_from_boot_info().running;
+    launchcore_bootloader_copies_layout(&layout, BOARD_BOOTLOADER_COPY_A_BASE, BOARD_BOOTLOADER_COPY_B_BASE,
+                                        BOARD_BOOTLOADER_STAGING_SIZE, running);
+    if (running >= 0) {
+        internal_writable[0] = (launchcore_region_t){layout.bootloader_staging_base, BOARD_BOOTLOADER_STAGING_SIZE};
+        internal_writable[1] = (launchcore_region_t){
+            layout.bootloader_copy_base[running] + LAUNCHCORE_COPY_CONFIRMED_AT(BOARD_BOOTLOADER_STAGING_SIZE),
+            LAUNCHCORE_COPY_MARK_BYTES};
+    }
     launchcore_stm32h7_flash_configure(&internal_cfg);
     if (launchcore_storage_route_configure(&route_table) != LAUNCHCORE_STORAGE_OK) return false;
     launchcore_storage_set_driver(&launchcore_storage_route_driver);

@@ -233,7 +233,8 @@ pub fn check(ui: &mut Ui, enabled: bool, on: &mut bool, text: &str) -> Response 
 
 /// A round light, drawn as an outline while off.
 pub fn lamp(ui: &mut Ui, on: bool, ink: Color32, name: &str, sense: egui::Sense) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(28.0, 28.0), sense);
+    let size = ui.spacing().interact_size.y.min(28.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), sense);
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, name));
     let p = ui.painter();
     let fill = if on { ink } else { colour(SURFACE_2) };

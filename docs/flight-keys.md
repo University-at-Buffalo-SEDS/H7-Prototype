@@ -11,7 +11,7 @@ key material:
 | A vehicle's SEDSnet E2E key (key id `0x48370001`) | A named secret inside the `.lckey`, for example `e2e-h7-prototype`. The flash tool sends it to the board in a signed **provisioning record**, which the bootloader stores in internal flash sector 6 (`0x080C0000`) | Yes |
 
 `config/dev_e2e.key` is the development E2E key. It is public (it's in the
-repository). Non-flight builds with `--encryption` compile it in, but only as
+repository). Non-flight builds compile it in, but only as
 a fallback for a board that has no provisioned key. Flight builds don't
 contain it at all. The old HMAC bootloader key (`config/dev_bootloader_signing.key`)
 is gone: LaunchCore 3.0 removed HMAC signatures.
@@ -23,7 +23,7 @@ is gone: LaunchCore 3.0 removed HMAC signatures.
 | Bootloader | **no-sign bench bootloader**: checks no signatures, runs signed and unsigned images | signing bootloader, trusts the team public key | signing bootloader, trusts the team public key |
 | Slot images, bundle | unsigned (labelled NO-SIGN) | signed with the team key | signed with the team key |
 | Passphrase needed | no | once per build (unless stored, below) | once per build (unless stored) |
-| E2E key (with `--encryption`) | provisioned key, else the dev key | provisioned key, else the dev key | **provisioned key only**; without one, SEDSnet stays off |
+| E2E key (unless `--no-encryption`) | provisioned key, else the dev key | provisioned key, else the dev key | **provisioned key only**; without one, SEDSnet stays off |
 | Override | `--sign` | `--no-sign` | always signed |
 
 A signing bootloader refuses unsigned images, bundles and provisioning
@@ -76,7 +76,7 @@ a 64-hex-digit file:
 ```sh
 .venv/bin/python <LaunchCore>/tools/launchcore_keys.py export-secret \
     --key-file <LaunchCore>/keys/seds-signing.lckey --name e2e-h7-prototype --output ~/h7-keys/e2e.key
-ui/target/release/h7-ui --encrypt --key-file ~/h7-keys/e2e.key
+ui/target/release/h7-ui --key-file ~/h7-keys/e2e.key
 ```
 
 The exported file is plaintext (mode 600). Keep it outside every repository
@@ -85,7 +85,7 @@ and off shared disks.
 ## Build and flash a flight image
 
 ```sh
-./build.py build --flight --encryption --app-version 1.3.0
+./build.py build --flight --app-version 1.3.0
 ./build.py flash --flight --no-build --provision-e2e e2e-h7-prototype
 ```
 
@@ -128,7 +128,7 @@ After the build, `build.py`:
 - scans the bootloader, both images and the bundle for the bytes of
   `config/dev_e2e.key`.
 
-`flash --flight --encryption` refuses to run without `--provision-e2e` (or a
+`flash --flight` refuses to run without `--provision-e2e` (or a
 `--provision-entry e2e-key=...`).
 
 An encrypted flight image on a board with no provisioned key keeps SEDSnet

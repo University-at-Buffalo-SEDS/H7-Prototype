@@ -21,7 +21,7 @@ def build(test, d, sources, main_code=None, defines=()):
         main.write_text(main_code)
         srcs.insert(0, str(main))
     exe = pathlib.Path(d) / 'test-bin'
-    base = [CC] + CFLAGS + list(defines) + [f'-I{ROOT / "App" / "Inc"}'] + srcs
+    base = [CC] + CFLAGS + list(defines) + [f'-I{ROOT / "App" / "Inc"}', f'-I{ROOT / "tests" / "launchcore_stub"}'] + srcs
     built = subprocess.run(base + SAN + ['-lm', '-o', str(exe)], text=True, capture_output=True)
     if built.returncode != 0 and 'sanitize' in built.stderr:
         built = subprocess.run(base + ['-lm', '-o', str(exe)], text=True, capture_output=True)

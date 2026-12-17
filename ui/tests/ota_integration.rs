@@ -22,6 +22,41 @@ fn connect(link: &LinkConfig, state: &common::Shared) -> (Session, common::FakeB
     (session, board)
 }
 
+/// Every periodic status must arrive, not just the odd one: the firmware sends
+/// most frames without a header (compact side transport).
+fn status_keeps_arriving(link: LinkConfig) {
+    let state: common::Shared = Arc::new(Mutex::new(common::BoardState::default()));
+    let (mut session, board) = connect(&link, &state);
+    session.wait_for_board(Duration::from_secs(5)).unwrap();
+    session.take_events();
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut uptimes = Vec::new();
+    while Instant::now() < end {
+        session.pump().unwrap();
+        for ev in session.take_events() {
+            if let SessionEvent::Packet(p) = ev
+                && let BoardPacket::Status(s) = p.packet
+            {
+                uptimes.push(s.uptime_ms);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    board.stop();
+    let gap = uptimes.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(u32::MAX);
+    assert!(uptimes.len() >= 15 && gap < 1000, "{} statuses in 5 s, biggest gap {gap} ms", uptimes.len());
+}
+
+#[test]
+fn status_keeps_arriving_plaintext() {
+    status_keeps_arriving(LinkConfig::plain());
+}
+
+#[test]
+fn status_keeps_arriving_encrypted() {
+    status_keeps_arriving(LinkConfig { encrypt: true, key: Some(KEY) });
+}
+
 fn ota_end_to_end(link: LinkConfig) {
     let state: common::Shared = Arc::new(Mutex::new(common::BoardState::default()));
     let (mut session, board) = connect(&link, &state);
@@ -174,7 +209,8 @@ fn bootloader_bundle_over_link() {
     let link = LinkConfig::plain();
     let state: common::Shared = Arc::new(Mutex::new(common::BoardState::default()));
     let (mut session, board) = connect(&link, &state);
-    let bl: Vec<u8> = (0..3000u32).map(|i| i as u8).collect();
+    let mut bl: Vec<u8> = (0..3000u32).map(|i| i as u8).collect();
+    bl[4..8].copy_from_slice(&0x0800_0301u32.to_le_bytes()); // runs from internal flash
     let bundle = build_test_bundle(3, &bl);
     let mut client = OtaClient::new(
         FirmwareSource::from_bytes(bundle.clone()).unwrap(),

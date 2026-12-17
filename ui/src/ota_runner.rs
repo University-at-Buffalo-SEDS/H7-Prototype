@@ -203,6 +203,16 @@ pub fn verify_after_reboot(outcome: &OtaOutcome, s: &crate::codec::H7Status) -> 
     use crate::codec::{format_packed_version, slot_name};
     use crate::image::UpdateKind;
     match outcome.kind {
+        UpdateKind::Combined => {
+            let want = outcome.bootloader_version.unwrap_or_default();
+            let app = verify_after_reboot(&OtaOutcome { kind: UpdateKind::Application, ..outcome.clone() }, s);
+            let boot = format!("bootloader version {}", s.bootloader_version);
+            match (app, s.bootloader_version == want) {
+                (Ok(a), true) => Ok(format!("{a}, {boot}")),
+                (Ok(a), false) => Err(format!("{a}, but the board still has {boot}; expected {want}")),
+                (Err(a), _) => Err(format!("{a}; {boot}")),
+            }
+        }
         UpdateKind::Application => {
             let want_slot = outcome.before.target_slot;
             let running = format!(

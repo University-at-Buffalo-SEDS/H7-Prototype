@@ -1,6 +1,7 @@
 //! egui desktop front-end. All I/O happens on the worker thread; this module
 //! only renders state and sends commands.
 
+use crate::colour_wheel::{colour_wheel, wheel_colour};
 use crate::theme::*;
 use eframe::egui::{self, Color32, RichText, Stroke, vec2};
 use egui_plot::{Line, Plot, PlotPoints};
@@ -20,7 +21,12 @@ use std::time::{Duration, Instant};
 /// Below this the rail becomes a row of tabs, as in the ground station.
 const RAIL_FROM_WIDTH: f32 = 900.0;
 const RAIL_WIDTH: f32 = 200.0;
+/// From this page width on the LEDs page puts its cards side by side.
+const TWO_COLUMNS_FROM_WIDTH: f32 = 860.0;
+/// One step of the LED sequence: number, nine LEDs, time, three buttons.
+const STEP_WIDTH: f32 = 470.0;
 const CONTROL_WIDTH: f32 = 240.0;
+const WHEEL_SIZE: f32 = 128.0;
 const CHANNEL_NAMES: [&str; 4] = ["BUFFER1", "BUFFER2", "BUFFER3", "BUFFER4"];
 const LED_GROUPS: [&str; 3] = ["D2", "D11", "D12"];
 /// The longest windows the charts offer.
@@ -143,6 +149,8 @@ struct OtaUi {
     source: Option<FirmwareSource>,
     load_msg: Result<String, String>,
     kind: UpdateKind,
+    /// Choose `kind` from the file and the board, until the user does.
+    auto: bool,
     chunk: usize,
     retries: u32,
     running: bool,
@@ -229,6 +237,11 @@ impl Series {
 
 pub struct App {
     worker: WorkerHandle,
+    /// How much of the page is below the window's edge, and the widest sequence step.
+    #[cfg(test)]
+    hidden_height: f32,
+    #[cfg(test)]
+    step_width: f32,
     types: Option<H7Types>,
     tab: Tab,
     // connection
@@ -262,6 +275,14 @@ pub struct App {
     // leds
     led_state: Option<LedState>,
     led_toggles: [bool; LED_COUNT],
+    brightness: u8,
+    hue: f32,
+    saturation: f32,
+    /// The RGB LED the wheel sets; None for all three.
+    colour_for: Option<usize>,
+    colour_sent: Option<Instant>,
+    /// When the slider last sent a value; the board's own value counts again a little later.
+    brightness_sent: Option<Instant>,
     pattern_id: u8,
     pattern_period: u16,
     pattern_repeat: u8,
@@ -328,11 +349,21 @@ impl App {
             live_paused: false,
             led_state: None,
             led_toggles: [false; LED_COUNT],
+            brightness: 100,
+            hue: 0.0,
+            saturation: 0.0,
+            colour_for: None,
+            colour_sent: None,
+            brightness_sent: None,
             pattern_id: 0,
-            pattern_period: 200,
+            pattern_period: 0,
             pattern_repeat: 0,
             seq: vec![SeqStep::from_bits(0b001_001_001, 300), SeqStep::from_bits(0b010_010_010, 300), SeqStep::from_bits(0b100_100_100, 300)],
             seq_repeat: 0,
+            #[cfg(test)]
+            hidden_height: 0.0,
+            #[cfg(test)]
+            step_width: 0.0,
             dac: [DacCommand { channel: 1, ..Default::default() }, DacCommand { channel: 2, ..Default::default() }],
             dac_status: None,
             cap_mask: [true; 4],
@@ -356,6 +387,7 @@ impl App {
                 source: None,
                 load_msg: Ok(String::new()),
                 kind: UpdateKind::Application,
+                auto: true,
                 chunk: DEFAULT_CHUNK,
                 retries: 5,
                 running: false,
@@ -488,7 +520,14 @@ impl App {
                 self.cap_series.trim(CAPTURE_KEPT_S);
             }
             BoardPacket::CaptureStatus(c) => self.cap_status = Some(c),
-            BoardPacket::LedState(l) => self.led_state = Some(l),
+            BoardPacket::LedState(l) => {
+                self.led_state = Some(l);
+                if let Some(percent) = l.brightness
+                    && self.brightness_sent.is_none_or(|t| t.elapsed() > Duration::from_secs(1))
+                {
+                    self.brightness = percent;
+                }
+            }
             BoardPacket::DacStatus(d) => self.dac_status = Some(d),
             BoardPacket::Config(c) => {
                 // Keep what is being edited.
@@ -673,7 +712,7 @@ impl App {
         let mut page = panel(PAGE, PADDING);
         page.inner_margin.top = 0;
         egui::CentralPanel::default().frame(page).show(ctx, |ui| {
-            egui::ScrollArea::vertical().id_salt(self.tab.title()).auto_shrink([false, false]).show(ui, |ui| {
+            let _page = egui::ScrollArea::vertical().id_salt(self.tab.title()).auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = GROUP_GAP;
                 match self.tab {
                     Tab::Live => self.live_page(ui),
@@ -686,6 +725,10 @@ impl App {
                     Tab::Console => self.console_page(ui),
                 }
             });
+            #[cfg(test)]
+            {
+                self.hidden_height = _page.content_size.y - _page.inner_rect.height();
+            }
         });
     }
 
@@ -860,26 +903,72 @@ impl App {
     }
 
     fn led_page(&mut self, ui: &mut egui::Ui) {
+        if ui.available_width() >= TWO_COLUMNS_FROM_WIDTH {
+            ui.columns(2, |c| {
+                self.led_set(&mut c[0]);
+                self.led_pattern(&mut c[1]);
+            });
+        } else {
+            self.led_set(ui);
+            self.led_pattern(ui);
+        }
+        card(ui, |ui| self.sequence_editor(ui));
+    }
+
+    fn led_set(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
-            title(ui, "On the board");
-            let Some(l) = &self.led_state else {
-                return muted(ui, "Connect to the board to see its LEDs.");
-            };
-            let mut bits = SeqStep::from_bits(l.led_bits, 0).leds;
-            led_groups(ui, &mut bits, egui::Sense::hover());
-            let pattern = LED_PATTERNS.iter().find(|(id, _)| *id == l.pattern_id).map_or("unknown", |(_, n)| n);
-            muted(
-                ui,
+            let state = self.led_state.map_or("Connect to the board to see its LEDs.".into(), |l| {
+                let pattern = LED_PATTERNS.iter().find(|(id, _)| *id == l.pattern_id).map_or("unknown", |(_, n)| n);
                 match l.mode {
                     0 => "Steady".into(),
                     1 => format!("Sequence, step {}, played {} times", l.step_index + 1, l.loops_done),
                     2 => format!("Pattern “{pattern}”, played {} times", l.loops_done),
                     m => format!("Mode {}", led_mode_name(m)),
-                },
-            );
+                }
+            });
+            low_row(ui, |ui| {
+                title(ui, "On the board");
+                ui.add_space(GAP);
+                muted(ui, state);
+            });
+            let mut bits = SeqStep::from_bits(self.led_state.map_or(0, |l| l.led_bits), 0).leds;
+            led_groups(ui, &mut bits, egui::Sense::hover());
         });
         card(ui, |ui| {
-            title(ui, "Set");
+            self.brightness_slider(ui);
+            ui.horizontal_top(|ui| {
+                self.colour_picker(ui);
+                ui.vertical(|ui| self.led_switches(ui));
+            });
+        });
+    }
+
+    /// The LEDs follow the pointer on the wheel, 20 times a second at most.
+    fn colour_picker(&mut self, ui: &mut egui::Ui) {
+        let enabled = self.connected && self.led_state.is_some_and(|l| l.brightness.is_some());
+        ui.vertical(|ui| {
+            ui.set_width(WHEEL_SIZE);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let r = colour_wheel(ui, enabled, WHEEL_SIZE, &mut self.hue, &mut self.saturation);
+            low_row(ui, |ui| {
+                let name = |of: Option<usize>| of.map_or("All LEDs", |g| LED_GROUPS[g]);
+                egui::ComboBox::from_id_salt("colour for").width(WHEEL_SIZE - 8.0).selected_text(name(self.colour_for)).show_ui(ui, |ui| {
+                    for of in [None, Some(0), Some(1), Some(2)] {
+                        ui.selectable_value(&mut self.colour_for, of, name(of));
+                    }
+                });
+            });
+            let due = self.colour_sent.is_none_or(|t| t.elapsed() > Duration::from_millis(50));
+            if (r.changed() && (due || !r.dragged())) || r.drag_stopped() {
+                self.colour_sent = Some(Instant::now());
+                let mask = self.colour_for.map_or(LED_ALL_MASK, |g| 0b111 << (3 * g));
+                let [red, green, blue, _] = wheel_colour(self.hue, self.saturation).to_array();
+                self.send_leds(LedCommand::colour(mask, [red, green, blue]), "LED colour");
+            }
+        });
+    }
+
+    fn led_switches(&mut self, ui: &mut egui::Ui) {
             led_groups(ui, &mut self.led_toggles, egui::Sense::click());
             ui.horizontal_wrapped(|ui| {
                 if primary(ui, self.connected, "Set LEDs").clicked() {
@@ -892,11 +981,31 @@ impl App {
                 if ui.button("All off").clicked() {
                     self.led_toggles = [false; LED_COUNT];
                 }
-                if danger(ui, self.connected, "Stop pattern").clicked() {
-                    self.send_leds(LedCommand::stop(), "LED stop");
-                }
             });
+    }
+
+    /// The LEDs follow while the slider moves, 20 times a second at most.
+    fn brightness_slider(&mut self, ui: &mut egui::Ui) {
+        let dims = self.led_state.is_none_or(|l| l.brightness.is_some());
+        low_row(ui, |ui| {
+            title(ui, "Set");
+            ui.add_space(PADDING);
+            muted(ui, "Brightness");
+            ui.spacing_mut().slider_width = (ui.available_width() - 80.0).clamp(80.0, CONTROL_WIDTH);
+            let slider = egui::Slider::new(&mut self.brightness, 0..=100).suffix(" %");
+            let r = ui.add_enabled(self.connected && dims, slider);
+            let due = self.brightness_sent.is_none_or(|t| t.elapsed() > Duration::from_millis(50));
+            if (r.changed() && (due || !r.dragged())) || r.drag_stopped() {
+                self.brightness_sent = Some(Instant::now());
+                self.send_leds(LedCommand::brightness(self.brightness), "LED brightness");
+            }
         });
+        if !dims {
+            muted(ui, "The firmware on the board cannot dim its LEDs yet.");
+        }
+    }
+
+    fn led_pattern(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
             title(ui, "Pattern");
             form_row(ui, "Pattern", "", |ui| {
@@ -905,21 +1014,28 @@ impl App {
                     .selected_text(sentence(LED_PATTERNS[self.pattern_id as usize].1))
                     .show_ui(ui, |ui| {
                         for (id, n) in LED_PATTERNS {
-                            ui.selectable_value(&mut self.pattern_id, id, sentence(n));
+                            if ui.selectable_value(&mut self.pattern_id, id, sentence(n)).changed() {
+                                self.pattern_period = 0; // each pattern has its own default
+                            }
                         }
                     });
             });
-            form_row(ui, "Step time", "0: the default, 200 ms", |ui| {
-                number(ui, egui::DragValue::new(&mut self.pattern_period).range(0..=10_000).suffix(" ms"));
+            let default = if self.pattern_id >= 5 { "2 s per colour" } else { "200 ms" };
+            form_row(ui, "Step time", "", |ui| {
+                number(ui, zero_as(egui::DragValue::new(&mut self.pattern_period).range(0..=60_000), default, " ms"));
             });
-            form_row(ui, "Times", "0: until it is stopped", |ui| {
-                number(ui, egui::DragValue::new(&mut self.pattern_repeat).range(0..=255));
+            form_row(ui, "Times", "", |ui| {
+                number(ui, zero_as(egui::DragValue::new(&mut self.pattern_repeat).range(0..=255), "until stopped", ""));
             });
-            if primary(ui, self.connected, "Play pattern").clicked() {
-                self.send_leds(LedCommand::pattern(self.pattern_id, self.pattern_period, self.pattern_repeat), "LED pattern");
-            }
+            ui.horizontal(|ui| {
+                if primary(ui, self.connected, "Play pattern").clicked() {
+                    self.send_leds(LedCommand::pattern(self.pattern_id, self.pattern_period, self.pattern_repeat), "LED pattern");
+                }
+                if danger(ui, self.connected, "Stop").on_hover_text("Stops a pattern or a sequence").clicked() {
+                    self.send_leds(LedCommand::stop(), "LED stop");
+                }
+            });
         });
-        card(ui, |ui| self.sequence_editor(ui));
     }
 
     fn send_leds(&mut self, command: LedCommand, what: &str) {
@@ -930,41 +1046,9 @@ impl App {
     }
 
     fn sequence_editor(&mut self, ui: &mut egui::Ui) {
-        title(ui, "Sequence");
-        let mut action: Option<(usize, i32)> = None; // (index, -1 up / +1 down / 0 delete)
-        ui.scope(|ui| {
-            ui.spacing_mut().interact_size.y = 28.0;
-            ui.spacing_mut().button_padding = vec2(8.0, 2.0);
-            ui.spacing_mut().item_spacing.y = 4.0;
-            egui::ScrollArea::both().id_salt("sequence").max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
-                for (i, s) in self.seq.iter_mut().enumerate() {
-                    ui.push_id(i, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add_sized([24.0, 28.0], egui::Label::new(RichText::new(format!("{}", i + 1)).size(TEXT_SM).color(colour(MUTED))));
-                            led_row(ui, &mut s.leds, egui::Sense::click());
-                            ui.add_sized([100.0, 28.0], egui::DragValue::new(&mut s.duration_ms).range(1..=65_535).suffix(" ms"));
-                            for (label, what, d) in [("⏶", "Move up", -1), ("⏷", "Move down", 1), ("🗙", "Delete", 0)] {
-                                if ui.button(label).on_hover_text(what).clicked() {
-                                    action = Some((i, d));
-                                }
-                            }
-                        });
-                    });
-                }
-            });
-        });
-        match action {
-            Some((i, 0)) => {
-                self.seq.remove(i);
-            }
-            Some((i, -1)) if i > 0 => self.seq.swap(i, i - 1),
-            Some((i, 1)) if i + 1 < self.seq.len() => self.seq.swap(i, i + 1),
-            _ => {}
-        }
-        form_row(ui, "Times", "0: until it is stopped", |ui| {
-            number(ui, egui::DragValue::new(&mut self.seq_repeat).range(0..=255));
-        });
         ui.horizontal_wrapped(|ui| {
+            title(ui, "Sequence");
+            ui.add_space(GAP);
             let steps = || self.seq.iter().map(|s| LedStep { led_bits: s.bits(), duration_ms: s.duration_ms }).collect();
             if primary(ui, self.connected && !self.seq.is_empty(), "Play sequence").clicked() {
                 self.send_leds(LedCommand::sequence(steps(), self.seq_repeat), "LED sequence");
@@ -1000,8 +1084,48 @@ impl App {
                     Err(e) => self.log(LineKind::Error, format!("load {}: {e}", p.display())),
                 }
             }
+            let times = egui::DragValue::new(&mut self.seq_repeat).range(0..=255).prefix("Times: ");
+            ui.add_sized([170.0, BUTTON_MIN_HEIGHT], zero_as(times, "until stopped", ""));
             muted(ui, format!("{} of {LED_MAX_STEPS} steps", self.seq.len()));
         });
+        let mut action: Option<(usize, i32)> = None; // (index, -1 up / +1 down / 0 delete)
+        // All steps are in view, down the first column and then down the next.
+        let columns = ((ui.available_width() / STEP_WIDTH) as usize).max(1);
+        let rows = self.seq.len().div_ceil(columns).max(1);
+        ui.columns(columns, |c| {
+            for (n, (ui, steps)) in c.iter_mut().zip(self.seq.chunks_mut(rows)).enumerate() {
+                ui.spacing_mut().interact_size.y = 24.0;
+                ui.spacing_mut().button_padding = vec2(5.0, 1.0);
+                ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+                for (k, s) in steps.iter_mut().enumerate() {
+                    let i = n * rows + k;
+                    ui.push_id(i, |ui| {
+                        let _row = ui.horizontal_wrapped(|ui| {
+                            ui.add_sized([20.0, 24.0], egui::Label::new(RichText::new(format!("{}", i + 1)).size(TEXT_SM).color(colour(MUTED))));
+                            led_row(ui, &mut s.leds, egui::Sense::click());
+                            ui.add_sized([72.0, 24.0], egui::DragValue::new(&mut s.duration_ms).range(1..=65_535).suffix(" ms"));
+                            for (label, what, d) in [("⏶", "Move up", -1), ("⏷", "Move down", 1), ("🗙", "Delete", 0)] {
+                                if ui.button(label).on_hover_text(what).clicked() {
+                                    action = Some((i, d));
+                                }
+                            }
+                        });
+                        #[cfg(test)]
+                        {
+                            self.step_width = self.step_width.max(_row.response.rect.width());
+                        }
+                    });
+                }
+            }
+        });
+        match action {
+            Some((i, 0)) => {
+                self.seq.remove(i);
+            }
+            Some((i, -1)) if i > 0 => self.seq.swap(i, i - 1),
+            Some((i, 1)) if i + 1 < self.seq.len() => self.seq.swap(i, i + 1),
+            _ => {}
+        }
     }
 
     fn dac_page(&mut self, ui: &mut egui::Ui) {
@@ -1228,7 +1352,7 @@ impl App {
             (SystemOp::ConfirmImage, "Confirm firmware", "The firmware confirms itself within 10 s of running well; three starts without that bring back the old one", false),
             (SystemOp::RestoreDefaults, "Restore default settings", "", true),
             (SystemOp::Reboot, "Reboot", "", true),
-            (SystemOp::RebootToRecovery, "Reboot to recovery", "The bootloader then waits for firmware on USART2 (ST-Link port, 115200 baud). It always installs a slot A image", true),
+            (SystemOp::RebootToRecovery, "Reboot to recovery", "The bootloader then waits for firmware over USB, the ST-Link or USART2 (build.py flash). It always installs a slot A image", true),
         ];
         if self.armed.is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(4)) {
             self.armed = None;
@@ -1314,15 +1438,15 @@ impl App {
 
     fn install_controls(&mut self, ui: &mut egui::Ui) {
         title(ui, "Install firmware");
-        if self.ota.kind == UpdateKind::Application {
+        if self.ota.kind != UpdateKind::Bootloader {
             muted(ui, "The new firmware starts on trial. If it does not confirm itself, the board returns to the present one.");
         }
         let mut load = false;
         ui.horizontal_wrapped(|ui| {
-            let r = text_field(ui, !self.ota.running, &mut self.ota.path, 2.0 * CONTROL_WIDTH, ".h7fw, .launchcore.img or .lcbundle");
+            let r = text_field(ui, !self.ota.running, &mut self.ota.path, 2.0 * CONTROL_WIDTH, ".seds, .launchcore.img or .lcbundle");
             load |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.add_enabled(!self.ota.running, egui::Button::new("Choose…")).clicked()
-                && let Some(p) = rfd::FileDialog::new().add_filter("firmware", &["h7fw", "img", "lcbundle"]).add_filter("all", &["*"]).pick_file()
+                && let Some(p) = rfd::FileDialog::new().add_filter("firmware", &["seds", "img", "lcbundle", "h7fw"]).add_filter("all", &["*"]).pick_file()
             {
                 self.ota.path = p.display().to_string();
                 load = true;
@@ -1338,25 +1462,39 @@ impl App {
             Err(e) => note(ui, Tone::Danger, e),
             _ => {}
         }
-        let (can_app, can_bl) = match &self.ota.source {
-            Some(FirmwareSource::Package(p)) => (true, p.bundle.is_some()),
-            Some(FirmwareSource::Image(_)) => (true, false),
-            Some(FirmwareSource::Bundle(_)) => (false, true),
-            None => (false, false),
-        };
+        let board = self.status.as_ref().map(|(s, _)| (s.bootloader_version, s.flag(status_flags::TWO_BOOTLOADERS)));
+        let mut skipped = None;
+        if let (Some(source), Some((version, first_stage))) = (&self.ota.source, board) {
+            if self.ota.auto && !self.ota.running {
+                self.ota.kind = source.kind_for(version, first_stage);
+            }
+            skipped = source.bootloader_skipped(version, first_stage);
+        }
+        let offers = |kind| self.ota.source.as_ref().is_some_and(|s| s.offers(kind));
+        let kinds = [(UpdateKind::Application, "Firmware"), (UpdateKind::Bootloader, "Bootloader"), (UpdateKind::Combined, "Both")]
+            .map(|(kind, text)| (offers(kind), kind, text));
+        let allowed = offers(self.ota.kind);
         form_row(ui, "Install", "", |ui| {
             ui.horizontal_wrapped(|ui| {
-                for (can, kind, text) in [(can_app, UpdateKind::Application, "Application"), (can_bl, UpdateKind::Bootloader, "Bootloader")] {
+                for (can, kind, text) in kinds {
+                    let before = self.ota.kind;
                     ui.add_enabled_ui(can && !self.ota.running, |ui| chip(ui, &mut self.ota.kind, kind, text));
+                    self.ota.auto &= self.ota.kind == before;
                 }
             });
         });
-        if self.ota.kind == UpdateKind::Bootloader {
-            note(
-                ui,
-                Tone::Warn,
-                "The bootloader is rewritten at the next reset. If power fails during that, only an ST-Link can bring the board back.",
-            );
+        if let Some(why) = &skipped {
+            muted(ui, format!("Firmware only: {why}."));
+        } else if self.ota.kind != UpdateKind::Application {
+            if board.is_some_and(|(_, first_stage)| !first_stage) {
+                note(
+                    ui,
+                    Tone::Warn,
+                    "The bootloader is rewritten at the next reset. If power fails during that, only an ST-Link can bring the board back.",
+                );
+            } else {
+                muted(ui, "The new bootloader also starts on trial. The present one stays on the board as the way back.");
+            }
         }
         form_row(ui, "Bytes per message", "a multiple of 32", |ui| {
             number(ui, egui::DragValue::new(&mut self.ota.chunk).range(32..=MAX_CHUNK).speed(32.0).suffix(" B"));
@@ -1365,10 +1503,6 @@ impl App {
         form_row(ui, "Retries", "for each message", |ui| {
             number(ui, egui::DragValue::new(&mut self.ota.retries).range(0..=50));
         });
-        let allowed = match self.ota.kind {
-            UpdateKind::Application => can_app,
-            UpdateKind::Bootloader => can_bl,
-        };
         ui.horizontal_wrapped(|ui| {
             if primary(ui, !self.ota.running && allowed && self.connected, "Update the board").clicked()
                 && let Some(src) = self.ota.source.clone()
@@ -1452,6 +1586,7 @@ impl App {
         match FirmwareSource::load(&path) {
             Ok(src) => {
                 self.ota.kind = src.default_kind();
+                self.ota.auto = true;
                 self.ota.load_msg = Ok(src.describe());
                 self.ota.source = Some(src);
             }
@@ -1471,6 +1606,22 @@ fn sentence(text: &str) -> String {
 
 fn number(ui: &mut egui::Ui, value: egui::DragValue<'_>) {
     ui.add_sized([CONTROL_WIDTH, BUTTON_MIN_HEIGHT], value);
+}
+
+/// A row that is lower than the buttons of a form.
+fn low_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 24.0;
+        ui.spacing_mut().button_padding.y = 3.0;
+        ui.horizontal(add);
+    });
+}
+
+/// Shows 0 as what it means. Typing 0 sets it.
+fn zero_as<'a>(value: egui::DragValue<'a>, word: &'a str, unit: &'a str) -> egui::DragValue<'a> {
+    value
+        .custom_formatter(move |v, _| if v == 0.0 { word.into() } else { format!("{v:.0}{unit}") })
+        .custom_parser(move |text| if text == word { Some(0.0) } else { text.trim_end_matches(unit).trim().parse().ok() })
 }
 
 fn details<K: AsRef<str>>(ui: &mut egui::Ui, rows: Vec<(K, String)>) {
@@ -1519,7 +1670,7 @@ fn led_groups(ui: &mut egui::Ui, leds: &mut [bool; LED_COUNT], sense: egui::Sens
                     }
                 });
             });
-            ui.add_space(PADDING);
+            ui.add_space(GAP);
         }
     });
 }
@@ -1608,7 +1759,7 @@ impl App {
             elapsed_ms: 3000,
             ..Default::default()
         }));
-        self.on_packet(BoardPacket::LedState(LedState { mode: 2, led_bits: 0b001_010_100, loops_done: 12, ..Default::default() }));
+        self.on_packet(BoardPacket::LedState(LedState { brightness: Some(60), mode: 2, led_bits: 0b001_010_100, loops_done: 12, ..Default::default() }));
         let mut dac = DacStatus::default();
         dac.channels[0] = DacChannelStatus { waveform: 2, running: 1, table_len: 256, amplitude_v: 1.0, offset_v: 1.5, actual_frequency_hz: 1000.0, duty: 0.5 };
         self.on_packet(BoardPacket::DacStatus(dac));
@@ -1653,6 +1804,32 @@ mod tests {
         app.on_ota(OtaUiEvent::Progress { acked: 1000, total: 4000, retries: 1, bytes_per_sec: 5000.0 });
         app.on_ota(OtaUiEvent::Failed("test".into()));
         draw(&mut app);
+    }
+
+    /// The LEDs page shows everything at once in the window's starting size.
+    #[test]
+    fn the_led_page_needs_no_scrolling() {
+        let mut app = app();
+        app.fill_in();
+        app.tab = Tab::Leds;
+        let ctx = egui::Context::default();
+        set_look(&ctx);
+        let mut hidden = |steps: usize, size: egui::Vec2| {
+            app.seq = vec![SeqStep { leds: [true; LED_COUNT], duration_ms: 65_535 }; steps];
+            for _ in 0..3 {
+                let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
+                let _ = ctx.run(egui::RawInput { screen_rect, ..Default::default() }, |ctx| app.layout(ctx));
+            }
+            (app.hidden_height, app.step_width)
+        };
+        for steps in [0, 3, 8, 14] {
+            let (height, width) = hidden(steps, vec2(1280.0, 860.0));
+            println!("{steps} steps: {height} below the edge, a step is {width} wide");
+            assert!(height <= 0.0, "{steps} steps: {height} below the edge");
+            assert!(width <= STEP_WIDTH, "a step is {width} wide");
+        }
+        println!("64: {:?}", hidden(64, vec2(1280.0, 860.0)));
+        println!("64 on 1920x1080: {:?}", hidden(64, vec2(1920.0, 1080.0)));
     }
 
     #[test]
