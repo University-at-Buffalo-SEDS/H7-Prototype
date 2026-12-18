@@ -13,7 +13,13 @@ uint32_t h7_thermal_idle_quarters(uint8_t step)
     return step <= 1u ? 0u : (uint32_t)step - 1u;
 }
 
-uint8_t h7_thermal_decide(h7_thermal_state_t *s, float t, uint32_t now)
+h7_thermal_restart_t h7_thermal_restart_action(bool marker, bool dts_ok, float dts_c)
+{
+    if (!marker) return H7_THERMAL_RESTART_NONE;
+    return dts_ok && dts_c >= H7_THERMAL_RESTART_C ? H7_THERMAL_RESTART_POWER_DOWN : H7_THERMAL_RESTART_REPORT;
+}
+
+uint8_t h7_thermal_decide(h7_thermal_state_t *s, float t, float dts, uint32_t now)
 {
     const uint8_t slowest = H7_THERMAL_STEPS - 1u;
     const bool first = !s->started;
@@ -21,13 +27,16 @@ uint8_t h7_thermal_decide(h7_thermal_state_t *s, float t, uint32_t now)
     s->started = true;
     s->critical = false;
     bool hot = false, limit = false, cool = false;
+    const bool was_over = s->over_critical;
+    s->over_critical = false;
     if (isnan(t)) {
         if (s->bad_reads < H7_THERMAL_BAD_READS_MAX) s->bad_reads++;
         hot = s->bad_reads >= H7_THERMAL_BAD_READS_MAX;
     } else {
         s->bad_reads = 0u;
         if (first || isnan(s->max_c) || t > s->max_c) s->max_c = t;
-        if (t >= H7_THERMAL_CRITICAL_C) {
+        s->over_critical = t >= H7_THERMAL_CRITICAL_C;
+        if (s->over_critical && (was_over || (!isnan(dts) && dts >= H7_THERMAL_CRITICAL_C))) {
             s->critical = true;
             if (s->step != slowest) {
                 s->step = slowest;
@@ -67,6 +76,8 @@ uint8_t h7_thermal_decide(h7_thermal_state_t *s, float t, uint32_t now)
 /* RTC backup register 30: "the last power-down was thermal" (BKP31R belongs to
  * the memory clock trial). */
 #define SHUTDOWN_MAGIC 0x54484F54u /* "THOT" */
+/* Longest wait for the capture to close its SD file before powering down. */
+#define EMERGENCY_WAIT_MS 2000u
 
 static h7_thermal_state_t s_state = {.max_c = NAN};
 static volatile uint32_t s_idle_quarters;
@@ -83,9 +94,18 @@ uint8_t h7_thermal_step(void)
     return s_state.step;
 }
 
-/* CPU at sys_ck / cpu_div with the AHB kept at sys_ck / 2. One write changes
- * both prescalers, so the buses never leave their clock. SysTick counts CPU
- * cycles (the ThreadX tick), so its reload follows. */
+/* CPU at sys_ck / cpu_div with the AHB kept at sys_ck / 2. The two prescalers
+ * are written one at a time, in the order that only ever lowers the AHB clock
+ * on the way (slower: D1CPRE then HPRE; faster: HPRE then D1CPRE), so the
+ * buses never run above their maximum. SysTick counts CPU cycles (the ThreadX
+ * tick), so its reload follows. */
+static void write_d1cfgr(uint32_t mask, uint32_t value)
+{
+    RCC->D1CFGR = (RCC->D1CFGR & ~mask) | value;
+    while ((RCC->D1CFGR & mask) != value) {
+    }
+}
+
 static void set_cpu_divider(uint32_t cpu_div)
 {
     const uint32_t want = cpu_div == 2u ? (RCC_SYSCLK_DIV2 | RCC_HCLK_DIV1) : (RCC_SYSCLK_DIV1 | RCC_HCLK_DIV2);
@@ -93,8 +113,12 @@ static void set_cpu_divider(uint32_t cpu_div)
     if ((RCC->D1CFGR & mask) == want) return;
     const uint32_t old_mhz = SystemCoreClock / 1000000u, primask = __get_PRIMASK();
     __disable_irq();
-    RCC->D1CFGR = (RCC->D1CFGR & ~mask) | want;
-    while ((RCC->D1CFGR & mask) != want) {
+    if (cpu_div == 2u) {
+        write_d1cfgr(RCC_D1CFGR_D1CPRE, RCC_SYSCLK_DIV2);
+        write_d1cfgr(RCC_D1CFGR_HPRE, RCC_HCLK_DIV1);
+    } else {
+        write_d1cfgr(RCC_D1CFGR_HPRE, RCC_HCLK_DIV2);
+        write_d1cfgr(RCC_D1CFGR_D1CPRE, RCC_SYSCLK_DIV1);
     }
     (void)HAL_RCC_GetHCLKFreq(); /* recomputes SystemCoreClock from the registers */
     SysTick->LOAD = (SysTick->LOAD + 1u) / old_mhz * (SystemCoreClock / 1000000u) - 1u;
@@ -130,13 +154,34 @@ UINT h7_thermal_threadx_init(TX_BYTE_POOL *byte_pool)
                             IDLE_PRIORITY, TX_NO_TIME_SLICE, TX_AUTO_START);
 }
 
+/* Starts IWDG1, or re-arms it if it runs: 32 kHz LSI / 64 (PR 4) x 2000 =
+ * 4 s, the same as MX_IWDG1_Init and the LaunchCore bootloader. The reset that
+ * ends Standby stops a watchdog started by software, so a power-down from the
+ * start-up check would otherwise never wake up. No option bytes. */
+static void arm_watchdog(void)
+{
+    IWDG1->KR = 0xCCCCu; /* start (no effect if it runs) */
+    IWDG1->KR = 0x5555u; /* unlock PR/RLR */
+    IWDG1->PR = 4u;
+    IWDG1->RLR = 2000u;
+    for (uint32_t i = 0; i < 1000000u && (IWDG1->SR & (IWDG_SR_PVU | IWDG_SR_RVU)) != 0u; ++i) {
+    }
+    IWDG1->KR = 0xAAAAu; /* reload with the new values */
+}
+
 /* Standby: the lowest power the chip has. Only a reset (the watchdog, NRST or
  * power) wakes it, so every interrupt source is switched off first. */
 static void power_down(void)
 {
-    RTC->BKP30R = SHUTDOWN_MAGIC;
     __disable_irq();
+    __HAL_RCC_RTC_CLK_ENABLE();
+    SET_BIT(PWR->CR1, PWR_CR1_DBP); /* backup domain writable */
+    for (uint32_t i = 0; i < 100000u && (PWR->CR1 & PWR_CR1_DBP) == 0u; ++i) {
+    }
+    RTC->BKP30R = SHUTDOWN_MAGIC;
+    arm_watchdog();
     SysTick->CTRL = 0u;
+    SCB->ICSR = SCB_ICSR_PENDSTCLR_Msk | SCB_ICSR_PENDSVCLR_Msk; /* or WFI returns at once */
     for (uint32_t i = 0; i < sizeof(NVIC->ICER) / sizeof(NVIC->ICER[0]); ++i) {
         NVIC->ICER[i] = 0xFFFFFFFFu;
         NVIC->ICPR[i] = 0xFFFFFFFFu;
@@ -158,11 +203,13 @@ void h7_thermal_boot_check(void)
     /* A LaunchCore 3.3 bootloader checks first, clears the marker and says so
      * in boot-info; an older one leaves the marker for this check. */
     if (h7_boot_after_thermal_shutdown()) s_after_shutdown = true;
-    if (RTC->BKP30R != SHUTDOWN_MAGIC) return;
+    const bool marker = RTC->BKP30R == SHUTDOWN_MAGIC;
+    if (!marker) return;
     int32_t t = 0;
     /* The DTS needs a moment after HAL_DTS_Start() for its first value. */
     for (int i = 0; i < 20 && HAL_DTS_GetTemperature(&hdts, &t) != HAL_OK; ++i) HAL_Delay(1);
-    if (HAL_DTS_GetTemperature(&hdts, &t) == HAL_OK && (float)t >= H7_THERMAL_RESTART_C) power_down();
+    const bool dts_ok = HAL_DTS_GetTemperature(&hdts, &t) == HAL_OK;
+    if (h7_thermal_restart_action(marker, dts_ok, (float)t) == H7_THERMAL_RESTART_POWER_DOWN) power_down();
     RTC->BKP30R = 0u;
     s_after_shutdown = true;
 }
@@ -185,9 +232,14 @@ static void emergency(float t)
                    tenths % 10, (int)H7_THERMAL_CRITICAL_C);
     stop_outputs();
     set_cpu_divider(2u);
+    s_idle_quarters = 0u; /* the other threads get all of the 260 MHz CPU to finish */
     h7_log("thermal: %s", text);
-    (void)h7_tel_publish_string(SEDS_DT_GENERIC_ERROR, text);
-    tx_thread_sleep(300); /* let the telemetry thread send it */
+    (void)h7_tel_publish_string(SEDS_DT_GENERIC_ERROR, text); /* only goes out with a USB host */
+    /* Let the capture close its SD file (STOPPING -> IDLE) and the telemetry
+     * thread send the message, at most EMERGENCY_WAIT_MS. */
+    for (uint32_t waited = 0; waited < EMERGENCY_WAIT_MS && capture_state() != ADC_CAP_STATE_IDLE; waited += 10u)
+        tx_thread_sleep(10);
+    tx_thread_sleep(300);
     power_down();
 }
 
@@ -195,7 +247,7 @@ void h7_thermal_poll(const h7_sensor_readings_t *r, uint32_t now)
 {
     const float t = hottest(r);
     const uint8_t was = s_state.step;
-    const uint8_t step = h7_thermal_decide(&s_state, t, now);
+    const uint8_t step = h7_thermal_decide(&s_state, t, r->dts_c, now);
     if (s_state.critical) emergency(t);
     const int tenths = isnan(t) ? 0 : (int)lroundf(t * 10.0f);
     if (step == was) return;

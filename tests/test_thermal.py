@@ -23,9 +23,9 @@ class ThermalPolicy(unittest.TestCase):
         cls.exe = build()
 
     def run_rows(self, rows):
-        text = "".join(f"{ms} {t}\n" for ms, t in rows)
+        text = "".join(" ".join(str(v) for v in row) + "\n" for row in rows)
         out = subprocess.run([self.exe], input=text, capture_output=True, text=True, check=True).stdout.splitlines()
-        steps = [tuple(int(v) for v in line.split()) for line in out if not line.startswith("map")]
+        steps = [tuple(int(v) for v in line.split()) for line in out if not line.startswith(("map", "restart"))]
         mapping = [tuple(int(v) for v in line.split()[1:]) for line in out if line.startswith("map")]
         return steps, mapping
 
@@ -56,6 +56,31 @@ class ThermalPolicy(unittest.TestCase):
     def test_critical_goes_straight_to_the_slowest_step(self):
         steps, _ = self.run_rows([(1000, 40), (1250, 115), (1500, 114), (5000, 85), (8000, 85)])
         self.assertEqual(steps, [(0, 0), (4, 1), (4, 0), (3, 0), (2, 0)])
+
+    def test_one_adc3_sample_at_critical_only_slows(self):
+        # (ms, hotter sensor, DTS): ADC3 alone at 120 C once is treated as the limit.
+        steps, _ = self.run_rows([(1000, 40, 40), (1250, 120, 80), (1500, 50, 50)])
+        self.assertEqual(steps, [(0, 0), (1, 0), (1, 0)])
+
+    def test_two_critical_readings_in_a_row_are_critical(self):
+        steps, _ = self.run_rows([(1000, 40, 40), (1250, 120, 80), (1500, 118, "nan")])
+        self.assertEqual(steps, [(0, 0), (1, 0), (4, 1)])
+
+    def test_the_dts_alone_confirms_critical(self):
+        steps, _ = self.run_rows([(1000, 40, 40), (1250, 116, 116)])
+        self.assertEqual(steps, [(0, 0), (4, 1)])
+
+    def restart(self, marker, ok, dts):
+        out = subprocess.run([self.exe], input=f"restart {marker} {ok} {dts}\n", capture_output=True, text=True,
+                             check=True).stdout.splitlines()
+        return int(out[0].split()[1])
+
+    def test_start_up_check(self):
+        none, report, down = 0, 1, 2
+        self.assertEqual(self.restart(0, 1, 120), none)    # no thermal power-down before
+        self.assertEqual(self.restart(1, 1, 105), down)    # still at the restart limit
+        self.assertEqual(self.restart(1, 1, 104.9), report)
+        self.assertEqual(self.restart(1, 0, 120), report)  # unreadable: start and report it
 
     def test_unreadable_sensor_counts_as_hot_but_not_critical(self):
         steps, _ = self.run_rows([(1000 * i, "nan") for i in range(1, 8)])
@@ -99,6 +124,27 @@ class ThermalWiring(unittest.TestCase):
         order = [body.index(k) for k in ("stop_outputs()", "SEDS_DT_GENERIC_ERROR", "tx_thread_sleep", "power_down()")]
         self.assertEqual(order, sorted(order))
         self.assertNotIn("FLASH->OPT", src)  # no option byte changes (FZ_IWDG_SDBY stays as it is)
+        self.assertIn("capture_state() != ADC_CAP_STATE_IDLE", body)  # waits (bounded) for the SD file to close
+
+    def test_power_down_arms_the_watchdog_first(self):
+        # The start-up check runs before MX_IWDG1_Init and the reset out of Standby
+        # stops a software-started IWDG: power_down() must start it itself.
+        src = self.read("App/Src/h7_thermal.c")
+        body = src[src.index("static void power_down"):src.index("static float hottest")]
+        order = [body.index(k) for k in ("PWR_CR1_DBP", "SHUTDOWN_MAGIC", "arm_watchdog()", "PENDSTCLR",
+                                         "HAL_PWR_EnterSTANDBYMode")]
+        self.assertEqual(order, sorted(order))
+        arm = src[src.index("static void arm_watchdog"):src.index("static void power_down")]
+        for k in ("0xCCCCu", "0x5555u", "PR = 4u", "RLR = 2000u", "0xAAAAu"):
+            self.assertIn(k, arm)
+
+    def test_clock_step_never_raises_the_bus_clock(self):
+        src = self.read("App/Src/h7_thermal.c")
+        body = src[src.index("static void set_cpu_divider"):src.index("/* Sleeps the CPU")]
+        slow = body.index("write_d1cfgr(RCC_D1CFGR_D1CPRE, RCC_SYSCLK_DIV2)")
+        self.assertLess(slow, body.index("write_d1cfgr(RCC_D1CFGR_HPRE, RCC_HCLK_DIV1)"))
+        fast = body.index("write_d1cfgr(RCC_D1CFGR_HPRE, RCC_HCLK_DIV2)")
+        self.assertLess(fast, body.index("write_d1cfgr(RCC_D1CFGR_D1CPRE, RCC_SYSCLK_DIV1)"))
 
     def test_bootloader_runs_launchcore_thermal(self):
         cfg = self.read("Bootloader/board_launchcore_config.h")

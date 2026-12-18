@@ -166,7 +166,7 @@ pub fn spawn(mut transport: impl Transport + 'static, link: LinkConfig, state: S
                         app_version: s.ota.active_app_version,
                         bootloader_version: s.ota.bootloader_version,
                         mcu_temp_c: 41.0,
-                        vdda_v: 3.0,
+                        vref_v: 3.0,
                         ..Default::default()
                     }
                 };

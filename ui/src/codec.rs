@@ -245,7 +245,8 @@ pub struct H7Status {
     pub ext_heap_free_bytes: u32,
     pub rtos_pool_free_bytes: u32,
     pub mcu_temp_c: f32,
-    pub vdda_v: f32,
+    /// Measured VREF+ from VREFINT (V); NaN until the first reading.
+    pub vref_v: f32,
     pub usb_rx_frames: u32,
     pub usb_tx_frames: u32,
     pub usb_rx_errors: u32,
@@ -277,7 +278,7 @@ impl H7Status {
             ext_heap_free_bytes: r.u32(),
             rtos_pool_free_bytes: r.u32(),
             mcu_temp_c: r.f32(),
-            vdda_v: r.f32(),
+            vref_v: r.f32(),
             usb_rx_frames: r.u32(),
             usb_tx_frames: r.u32(),
             usb_rx_errors: r.u32(),
@@ -295,7 +296,7 @@ impl H7Status {
         w.u32(self.uptime_ms).u32(self.app_version).u32(self.bootloader_version);
         w.u32(self.slot_a_version).u32(self.slot_b_version);
         w.u32(self.ext_heap_free_bytes).u32(self.rtos_pool_free_bytes);
-        w.f32(self.mcu_temp_c).f32(self.vdda_v);
+        w.f32(self.mcu_temp_c).f32(self.vref_v);
         w.u32(self.usb_rx_frames).u32(self.usb_tx_frames).u32(self.usb_rx_errors);
         w.u32(self.reset_reason).u32(self.sd_free_kib);
         w.u8(self.flash_mhz).u8(self.ram_mhz).u8(self.sd_mhz).u8(self.cpu_5mhz);
@@ -1153,7 +1154,7 @@ mod tests {
         assert_eq!(s.ext_heap_free_bytes, 1_000_000);
         assert_eq!(s.rtos_pool_free_bytes, 2_000);
         assert_eq!(s.mcu_temp_c, 36.5);
-        assert_eq!(s.vdda_v, 3.3);
+        assert_eq!(s.vref_v, 3.3);
         assert_eq!((s.usb_rx_frames, s.usb_tx_frames, s.usb_rx_errors), (10, 11, 12));
         assert_eq!(s.reset_reason, 0x0C00_0000);
         assert_eq!(s.sd_free_kib, 999);

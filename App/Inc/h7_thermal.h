@@ -23,15 +23,17 @@
  *
  * H7_THERMAL_CRITICAL_C (115) is an emergency: the ADC capture and the DAC stop,
  * a SEDSnet GENERIC_ERROR goes to the ground station, and the chip powers down
- * (Standby). The independent watchdog keeps running in Standby (option byte
- * FZ_IWDG_SDBY is left alone), so it restarts the board after about 4 s. A
+ * (Standby). The independent watchdog is started first if nothing started it
+ * yet, and keeps running in Standby (option byte FZ_IWDG_SDBY is left alone),
+ * so it restarts the board after about 4 s. A
  * backup register remembers the shutdown: the next start powers down again at
  * once while the chip is still at or above H7_THERMAL_RESTART_C, and otherwise
  * reports it in H7_SENSORS.
  *
  * The control reads the hotter of the two on-chip sensors (DTS and ADC3). If
  * neither can be read H7_THERMAL_BAD_READS_MAX times in a row, that counts as
- * hot (never as critical). The first reading after start is not held back: the
+ * hot (never as critical). Critical needs the DTS at or above the limit, or
+ * two readings in a row there: one noisy ADC3 sample only slows the chip. The first reading after start is not held back: the
  * bootloader may hand over a chip that is already hot.
  */
 #include <stdbool.h>
@@ -51,17 +53,24 @@
 
 typedef struct {
     uint8_t step;
-    bool critical;          /* the last reading was at or above H7_THERMAL_CRITICAL_C */
+    bool critical;          /* the last reading confirmed H7_THERMAL_CRITICAL_C */
+    bool over_critical;     /* the reading before was at or above it */
     float max_c;            /* hottest reading since start, NaN before the first */
     uint32_t bad_reads;
     uint32_t last_change_ms;
     bool started;           /* the first reading may change the step at once */
 } h7_thermal_state_t;
 
-/* Pure policy (host-tested): the step after one reading taken at now_ms. NaN =
- * the sensor could not be read. Sets state->critical on the reading that
- * reaches the critical limit. */
-uint8_t h7_thermal_decide(h7_thermal_state_t *state, float temp_c, uint32_t now_ms);
+/* Pure policy (host-tested): the step after one reading taken at now_ms.
+ * temp_c is the hotter sensor, dts_c the DTS alone; NaN = could not be read.
+ * Sets state->critical when the critical limit is confirmed: by the DTS, or by
+ * a second reading in a row. An unconfirmed one counts as the limit. */
+uint8_t h7_thermal_decide(h7_thermal_state_t *state, float temp_c, float dts_c, uint32_t now_ms);
+
+/* What the start-up check does (host-tested). marker: BKP30R holds "THOT";
+ * dts_ok/dts_c: the DTS reading. */
+typedef enum { H7_THERMAL_RESTART_NONE, H7_THERMAL_RESTART_REPORT, H7_THERMAL_RESTART_POWER_DOWN } h7_thermal_restart_t;
+h7_thermal_restart_t h7_thermal_restart_action(bool marker, bool dts_ok, float dts_c);
 
 /* The CPU clock divider (1 or 2) and the sleep share in quarters for a step. */
 uint32_t h7_thermal_cpu_divider(uint8_t step);

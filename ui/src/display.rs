@@ -91,7 +91,7 @@ pub fn status_lines(s: &H7Status) -> Vec<(String, String)> {
         ("Capture".into(), capture_state_name(s.capture_state).into()),
         ("Uptime".into(), uptime(s.uptime_ms)),
         ("MCU temp".into(), format!("{:.1} °C", s.mcu_temp_c)),
-        ("ADC reference".into(), volts(s.vdda_v)),
+        ("ADC reference".into(), volts(s.vref_v)),
         ("HyperRAM heap free".into(), bytes(s.ext_heap_free_bytes as u64)),
         ("RTOS pool free".into(), bytes(s.rtos_pool_free_bytes as u64)),
         ("SD free".into(), bytes(s.sd_free_kib as u64 * 1024)),
@@ -114,7 +114,7 @@ pub fn led_bits(bits: u16) -> String {
 pub fn packet_line(p: &BoardPacket) -> String {
     match p {
         BoardPacket::Status(s) => format!(
-            "H7_STATUS slot={} app={} bl={} A={} B={} flags=[{}] cap={} up={} temp={:.1}C vdda={:.3}V heap={} pool={} usb board rx/tx/err={}/{}/{} rsr={} sd_free={}KiB clocks cpu/flash/ram/sd={}/{}/{}/{}MHz",
+            "H7_STATUS slot={} app={} bl={} A={} B={} flags=[{}] cap={} up={} temp={:.1}C vref={:.3}V heap={} pool={} usb board rx/tx/err={}/{}/{} rsr={} sd_free={}KiB clocks cpu/flash/ram/sd={}/{}/{}/{}MHz",
             slot_name(s.active_slot),
             format_packed_version(s.app_version),
             s.bootloader_version,
@@ -124,7 +124,7 @@ pub fn packet_line(p: &BoardPacket) -> String {
             capture_state_name(s.capture_state),
             uptime(s.uptime_ms),
             s.mcu_temp_c,
-            s.vdda_v,
+            s.vref_v,
             s.ext_heap_free_bytes,
             s.rtos_pool_free_bytes,
             s.usb_rx_frames,

@@ -1769,7 +1769,7 @@ impl App {
             ext_heap_free_bytes: 30 << 20,
             rtos_pool_free_bytes: 90 << 10,
             mcu_temp_c: 41.3,
-            vdda_v: 3.297,
+            vref_v: 3.297,
             usb_rx_frames: 812,
             usb_tx_frames: 40_312,
             usb_rx_errors: 0,
