@@ -171,14 +171,20 @@ static void arm_watchdog(void)
 
 /* Standby: the lowest power the chip has. Only a reset (the watchdog, NRST or
  * power) wakes it, so every interrupt source is switched off first. */
-static void power_down(void)
+/* RTC->BKP30R = "THOT", with the backup domain made writable here. */
+static void set_marker(void)
 {
-    __disable_irq();
     __HAL_RCC_RTC_CLK_ENABLE();
     SET_BIT(PWR->CR1, PWR_CR1_DBP); /* backup domain writable */
     for (uint32_t i = 0; i < 100000u && (PWR->CR1 & PWR_CR1_DBP) == 0u; ++i) {
     }
     RTC->BKP30R = SHUTDOWN_MAGIC;
+}
+
+static void power_down(void)
+{
+    __disable_irq();
+    set_marker();
     arm_watchdog();
     SysTick->CTRL = 0u;
     SCB->ICSR = SCB_ICSR_PENDSTCLR_Msk | SCB_ICSR_PENDSVCLR_Msk; /* or WFI returns at once */
@@ -230,6 +236,7 @@ static void emergency(float t)
     char text[96];
     (void)snprintf(text, sizeof(text), "H7 CRITICAL: chip at %d.%d C (limit %d C), powering down", tenths / 10,
                    tenths % 10, (int)H7_THERMAL_CRITICAL_C);
+    set_marker(); /* first: a watchdog reset during the wait below still restarts as a thermal shutdown */
     stop_outputs();
     set_cpu_divider(2u);
     s_idle_quarters = 0u; /* the other threads get all of the 260 MHz CPU to finish */

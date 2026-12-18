@@ -131,9 +131,12 @@ class ThermalWiring(unittest.TestCase):
         # stops a software-started IWDG: power_down() must start it itself.
         src = self.read("App/Src/h7_thermal.c")
         body = src[src.index("static void power_down"):src.index("static float hottest")]
-        order = [body.index(k) for k in ("PWR_CR1_DBP", "SHUTDOWN_MAGIC", "arm_watchdog()", "PENDSTCLR",
-                                         "HAL_PWR_EnterSTANDBYMode")]
+        order = [body.index(k) for k in ("set_marker()", "arm_watchdog()", "PENDSTCLR", "HAL_PWR_EnterSTANDBYMode")]
         self.assertEqual(order, sorted(order))
+        marker = src[src.index("static void set_marker"):src.index("static void power_down")]
+        self.assertLess(marker.index("PWR_CR1_DBP"), marker.index("RTC->BKP30R = SHUTDOWN_MAGIC"))
+        emergency = src[src.index("static void emergency"):src.index("void h7_thermal_poll")]
+        self.assertLess(emergency.index("set_marker()"), emergency.index("stop_outputs()"))
         arm = src[src.index("static void arm_watchdog"):src.index("static void power_down")]
         for k in ("0xCCCCu", "0x5555u", "PR = 4u", "RLR = 2000u", "0xAAAAu"):
             self.assertIn(k, arm)
