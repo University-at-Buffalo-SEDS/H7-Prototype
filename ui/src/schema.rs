@@ -36,6 +36,7 @@ pub mod ids {
     pub const DT_H7_LED_STATE: u32 = 257_919_305;
     pub const DT_H7_DAC_STATUS: u32 = 260_437_277;
     pub const DT_H7_CONFIG: u32 = 168_817_732;
+    pub const DT_H7_SENSORS: u32 = 77_014_669;
     pub const DT_H7_LED_COMMAND: u32 = 101_538_653;
     pub const DT_H7_DAC_COMMAND: u32 = 99_056_008;
     pub const DT_H7_CAPTURE_COMMAND: u32 = 110_830_786;
@@ -55,6 +56,7 @@ pub struct H7Types {
     pub led_state: DataType,
     pub dac_status: DataType,
     pub config: DataType,
+    pub sensors: DataType,
     pub led_command: DataType,
     pub dac_command: DataType,
     pub capture_command: DataType,
@@ -79,6 +81,7 @@ fn register() -> Result<H7Types, String> {
         led_state: dt("H7_LED_STATE")?,
         dac_status: dt("H7_DAC_STATUS")?,
         config: dt("H7_CONFIG")?,
+        sensors: dt("H7_SENSORS")?,
         led_command: dt("H7_LED_COMMAND")?,
         dac_command: dt("H7_DAC_COMMAND")?,
         capture_command: dt("H7_CAPTURE_COMMAND")?,
@@ -138,6 +141,7 @@ mod tests {
             (t.led_state, ids::DT_H7_LED_STATE),
             (t.dac_status, ids::DT_H7_DAC_STATUS),
             (t.config, ids::DT_H7_CONFIG),
+            (t.sensors, ids::DT_H7_SENSORS),
             (t.led_command, ids::DT_H7_LED_COMMAND),
             (t.dac_command, ids::DT_H7_DAC_COMMAND),
             (t.capture_command, ids::DT_H7_CAPTURE_COMMAND),

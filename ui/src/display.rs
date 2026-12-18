@@ -38,6 +38,42 @@ pub fn reset_reason(rsr: u32) -> String {
     if names.is_empty() { format!("0x{rsr:08x}") } else { format!("0x{rsr:08x} ({})", names.join("|")) }
 }
 
+/// NaN = not measured (older firmware sent a fixed 3.3).
+fn volts(v: f32) -> String {
+    if v.is_nan() { "not measured".into() } else { format!("{v:.3} V") }
+}
+
+pub fn celsius(c: Option<f32>) -> String {
+    c.map_or("not readable".into(), |c| format!("{c:.1} °C"))
+}
+
+pub fn thermal_step(s: &H7Sensors) -> String {
+    match s.step {
+        0 => "full speed".into(),
+        1 => "CPU at half speed".into(),
+        _ => format!("CPU at half speed, awake {} %", s.awake_percent),
+    }
+}
+
+pub fn sensor_lines(s: &H7Sensors) -> Vec<(String, String)> {
+    let limits = format!(
+        "slows from {}, limit {}, powers down at {}",
+        celsius(s.hot_c),
+        celsius(s.limit_c),
+        celsius(s.critical_c)
+    );
+    vec![
+        ("Chip temperature (DTS)".into(), celsius(s.dts_c)),
+        ("Chip temperature (ADC sensor)".into(), celsius(s.adc_c)),
+        ("Hottest since start".into(), celsius(s.max_c)),
+        ("Thermal step".into(), format!("{} ({})", s.step, thermal_step(s))),
+        ("CPU clock".into(), mhz(s.cpu_hz / 1_000_000)),
+        ("ADC reference".into(), if s.vref_mv == 0 { "not measured".into() } else { format!("{:.3} V", s.vref_mv as f32 / 1000.0) }),
+        ("Thermal limits".into(), limits),
+        ("HyperFlash, HyperRAM, SD card".into(), "no readable temperature sensor".into()),
+    ]
+}
+
 /// 0 = the firmware is too old to report it.
 fn mhz(n: u32) -> String {
     if n == 0 { "not reported".into() } else { format!("{n} MHz") }
@@ -55,7 +91,7 @@ pub fn status_lines(s: &H7Status) -> Vec<(String, String)> {
         ("Capture".into(), capture_state_name(s.capture_state).into()),
         ("Uptime".into(), uptime(s.uptime_ms)),
         ("MCU temp".into(), format!("{:.1} °C", s.mcu_temp_c)),
-        ("VDDA".into(), format!("{:.3} V", s.vdda_v)),
+        ("ADC reference".into(), volts(s.vdda_v)),
         ("HyperRAM heap free".into(), bytes(s.ext_heap_free_bytes as u64)),
         ("RTOS pool free".into(), bytes(s.rtos_pool_free_bytes as u64)),
         ("SD free".into(), bytes(s.sd_free_kib as u64 * 1024)),
@@ -132,6 +168,17 @@ pub fn packet_line(p: &BoardPacket) -> String {
             led_bits(l.led_bits),
             l.step_index,
             l.loops_done
+        ),
+        BoardPacket::Sensors(s) => format!(
+            "H7_SENSORS dts={} adc={} max={} step={} awake={}% cpu={}MHz vref={}mV flags=0x{:02x}",
+            celsius(s.dts_c),
+            celsius(s.adc_c),
+            celsius(s.max_c),
+            s.step,
+            s.awake_percent,
+            s.cpu_hz / 1_000_000,
+            s.vref_mv,
+            s.flags
         ),
         BoardPacket::DacStatus(d) => {
             let ch = |c: &DacChannelStatus| {

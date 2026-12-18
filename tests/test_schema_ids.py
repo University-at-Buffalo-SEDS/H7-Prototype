@@ -36,7 +36,7 @@ class SchemaIds(unittest.TestCase):
         types = {t["name"]: t for t in schema["types"]}
         for cmd in ("H7_LED_COMMAND", "H7_DAC_COMMAND", "H7_CAPTURE_COMMAND", "H7_CONFIG_SET", "H7_SYSTEM_COMMAND"):
             self.assertEqual(types[cmd]["endpoints"], ["H7Prototype"])
-        for data in ("H7_STATUS", "H7_ADC_SAMPLES", "H7_ADC_BLOCK", "H7_CAPTURE_STATUS", "H7_CONFIG"):
+        for data in ("H7_STATUS", "H7_ADC_SAMPLES", "H7_ADC_BLOCK", "H7_CAPTURE_STATUS", "H7_CONFIG", "H7_SENSORS"):
             self.assertIn("H7HostUi", types[data]["endpoints"])
 
 

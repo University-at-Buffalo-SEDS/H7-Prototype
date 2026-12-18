@@ -20,6 +20,8 @@ uint32_t h7_tel_host_packets(void);
  * router refuses (queue budget), the payload is dropped and counted. */
 bool h7_tel_publish_bytes(uint32_t type, const void *data, size_t len);
 bool h7_tel_publish_f32(uint32_t type, const float *values, size_t count);
+/* Dynamic string types such as GENERIC_ERROR. */
+bool h7_tel_publish_string(uint32_t type, const char *text);
 
 /* Human-readable log: sent as an A7 7A text frame on USB and kept in a small
  * ring for the status console. printf-style, truncated at 160 bytes. */

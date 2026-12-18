@@ -291,6 +291,7 @@ pub struct App {
     // dac
     dac: [DacCommand; 2],
     dac_status: Option<DacStatus>,
+    sensors: Option<H7Sensors>,
     // capture
     cap_mask: [bool; 4],
     cap_rate: u32,
@@ -366,6 +367,7 @@ impl App {
             step_width: 0.0,
             dac: [DacCommand { channel: 1, ..Default::default() }, DacCommand { channel: 2, ..Default::default() }],
             dac_status: None,
+            sensors: None,
             cap_mask: [true; 4],
             cap_rate: 10_000,
             cap_duration: 0,
@@ -529,6 +531,7 @@ impl App {
                 }
             }
             BoardPacket::DacStatus(d) => self.dac_status = Some(d),
+            BoardPacket::Sensors(s) => self.sensors = Some(s),
             BoardPacket::Config(c) => {
                 // Keep what is being edited.
                 if self.board_config.is_none_or(|old| old == self.config_edit) {
@@ -1304,16 +1307,30 @@ impl App {
                 (true, false) => "Flash failed",
                 (false, false) => "Both failed",
             };
+            let temperature = match &self.sensors {
+                Some(t) => ("Chip temperature", display::celsius(t.hottest_c()), display::thermal_step(t)),
+                None => ("Chip temperature", format!("{:.1} °C", s.mcu_temp_c), "speed not reported".into()),
+            };
             tiles(
                 ui,
                 &[
                     ("Application", format_packed_version(s.app_version), format!("slot {}", slot_name(s.active_slot))),
                     ("Uptime", display::uptime(s.uptime_ms), format!("reset: {}", display::reset_reason(s.reset_reason))),
-                    ("MCU temperature", format!("{:.1} °C", s.mcu_temp_c), format!("VDDA {:.3} V", s.vdda_v)),
+                    temperature,
                     ("SD card", sd.0, sd.1),
                     ("HyperRAM, HyperFlash", memory.into(), format!("{} of RAM free", display::bytes(s.ext_heap_free_bytes as u64))),
                 ],
             );
+            if let Some(t) = &self.sensors {
+                if t.flag(sensor_flags::AT_LIMIT) {
+                    note(ui, Tone::Danger, "The chip is at its 100 °C limit. The board is running slower to cool down.");
+                } else if t.flag(sensor_flags::HOT) {
+                    note(ui, Tone::Warn, "The chip is hot. The board is running slower to stay below 100 °C.");
+                }
+                if t.flag(sensor_flags::AFTER_THERMAL_SHUTDOWN) {
+                    note(ui, Tone::Danger, "The board powered itself down because the chip reached 115 °C, and has restarted since.");
+                }
+            }
             for (flag, name) in [(status_flags::HYPERRAM_OK, "HyperRAM"), (status_flags::HYPERFLASH_OK, "HyperFlash")] {
                 if !s.flag(flag) {
                     note(ui, Tone::Danger, &format!("{name} does not work. Run the hardware tests to find out why."));
@@ -1335,6 +1352,13 @@ impl App {
                 rows.push(("Router errors", format!("{}: {}", s.router_errors, s.last_router_error.as_deref().unwrap_or("unknown"))));
             }
             details(ui, rows);
+        });
+        card(ui, |ui| {
+            title(ui, "Temperatures");
+            match &self.sensors {
+                Some(t) => details(ui, display::sensor_lines(t)),
+                None => muted(ui, "The board has not sent its temperatures yet (firmware before H7_SENSORS)."),
+            }
         });
         card(ui, |ui| {
             title(ui, "Board status");
@@ -1720,6 +1744,19 @@ impl App {
         let ok = status_flags::HYPERRAM_OK | status_flags::HYPERFLASH_OK | status_flags::USB_HOST_CONNECTED;
         (self.connected, self.wanted, self.board_seen) = (true, true, true);
         self.on_packet(BoardPacket::Config(H7Config::default()));
+        self.on_packet(BoardPacket::Sensors(H7Sensors {
+            step: 0,
+            flags: sensor_flags::DTS_OK | sensor_flags::ADC_OK | sensor_flags::VREF_OK,
+            awake_percent: 100,
+            dts_c: Some(41.0),
+            adc_c: Some(39.5),
+            max_c: Some(43.0),
+            vref_mv: 3001,
+            cpu_hz: 520_000_000,
+            hot_c: Some(90.0),
+            limit_c: Some(100.0),
+            critical_c: Some(115.0),
+        }));
         self.on_packet(BoardPacket::Status(H7Status {
             active_slot: 0,
             flags: ok,

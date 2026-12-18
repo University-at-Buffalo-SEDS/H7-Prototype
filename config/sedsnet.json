@@ -1166,6 +1166,23 @@
       "priority": 60
     },
     {
+      "rust": "H7Sensors",
+      "name": "H7_SENSORS",
+      "doc": "H7 temperatures, ADC reference and thermal speed step v1, 32 LE bytes, 1 Hz; layout in docs/protocol.md.",
+      "class": "Data",
+      "element": {
+        "kind": "Static",
+        "data_type": "UInt8",
+        "count": 32
+      },
+      "endpoints": [
+        "H7HostUi",
+        "ActuatorGroundStation"
+      ],
+      "reliable": "Off",
+      "priority": 45
+    },
+    {
       "rust": "H7LedCommand",
       "name": "H7_LED_COMMAND",
       "doc": "H7 LED set/sequence/pattern command v1 (dynamic, <= 268 bytes).",

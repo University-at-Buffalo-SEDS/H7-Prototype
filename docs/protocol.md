@@ -55,7 +55,7 @@ The board's hostname is `H7`. It announces discovery on connect.
 | 24 | u32 | ext_heap_free_bytes (HyperRAM heap) |
 | 28 | u32 | rtos_pool_free_bytes |
 | 32 | f32 | mcu_temp_c |
-| 36 | f32 | vdda_v |
+| 36 | f32 | ADC reference VREF+ in volts, measured through VREFINT (3.0 V REF3430; NaN until read; older firmware sent a fixed 3.3) |
 | 40 | u32 | usb_rx_frames (the board received, from the host) |
 | 44 | u32 | usb_tx_frames (the board sent, to the host) |
 | 48 | u32 | usb_rx_errors (CRC/framing) |
@@ -65,6 +65,32 @@ The board's hostname is `H7`. It announces discovery on connect.
 | 61 | u8 | HyperRAM clock in MHz |
 | 62 | u8 | SD card clock in MHz (0 = no card mounted) |
 | 63 | u8 | CPU clock in units of 5 MHz |
+
+### H7_SENSORS (32 B, 1 Hz)
+Temperatures and the thermal speed step (`App/Inc/h7_thermal.h`,
+`App/Inc/h7_sensors.h`). Temperatures are i16 tenths of a degree C;
+-32768 = not readable.
+
+| off | type | field |
+|---|---|---|
+| 0 | u8 | version = 1 |
+| 1 | u8 | thermal step: 0 = 520 MHz, 1 = 260 MHz, 2..4 = 260 MHz and asleep 25/50/75 % |
+| 2 | u8 | flags: b0 DTS read, b1 ADC3 sensor read, b2 at or above the slow-down temperature, b3 at or above the limit, b4 this start follows a thermal power-down, b5 VREF+ measured |
+| 3 | u8 | percent of the time the CPU is awake (100/75/50/25) |
+| 4 | i16 | DTS temperature |
+| 6 | i16 | ADC3 temperature sensor |
+| 8 | i16 | hottest reading since start |
+| 10 | u16 | ADC reference VREF+ in mV (0 = not measured) |
+| 12 | u32 | CPU clock in Hz |
+| 16 | i16 | slow-down temperature (90 °C) |
+| 18 | i16 | limit (100 °C) |
+| 20 | i16 | emergency power-down (115 °C) |
+| 22 | 10 B | reserved (0) |
+
+At the emergency temperature the board stops the ADC capture and the DAC,
+sends a `GENERIC_ERROR` string ("H7 CRITICAL: chip at ... C, powering down")
+and enters Standby. The HyperFlash, HyperRAM and SD card have no readable
+temperature sensor.
 
 ### H7_ADC_SAMPLES (4 × f32)
 Calibrated volts for BUFFER1..BUFFER4, sent at `live_rate_hz` while live

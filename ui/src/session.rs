@@ -91,6 +91,7 @@ pub enum BoardPacket {
     CaptureStatus(CaptureStatus),
     LedState(LedState),
     DacStatus(DacStatus),
+    Sensors(H7Sensors),
     Config(H7Config),
     Other { type_name: String, len: usize },
     DecodeError { type_name: String, error: String },
@@ -110,6 +111,8 @@ impl BoardPacket {
             LedState::decode(payload).map(BoardPacket::LedState)
         } else if ty == types.dac_status {
             DacStatus::decode(payload).map(BoardPacket::DacStatus)
+        } else if ty == types.sensors {
+            H7Sensors::decode(payload).map(BoardPacket::Sensors)
         } else if ty == types.config {
             H7Config::decode(payload).map(BoardPacket::Config)
         } else {

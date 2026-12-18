@@ -57,6 +57,9 @@ impl<'a> Rd<'a> {
     fn f32(&mut self) -> f32 {
         f32::from_bits(self.u32())
     }
+    fn i16(&mut self) -> i16 {
+        self.u16() as i16
+    }
     fn skip(&mut self, n: usize) {
         self.1 += n;
     }
@@ -145,6 +148,88 @@ pub mod status_flags {
         (HYPERFLASH_OK, "HyperFlash OK"),
         (TWO_BOOTLOADERS, "two bootloader copies"),
     ];
+}
+
+/// H7_SENSORS flag bits (docs/protocol.md).
+pub mod sensor_flags {
+    pub const DTS_OK: u8 = 0x01;
+    pub const ADC_OK: u8 = 0x02;
+    pub const HOT: u8 = 0x04;
+    pub const AT_LIMIT: u8 = 0x08;
+    pub const AFTER_THERMAL_SHUTDOWN: u8 = 0x10;
+    pub const VREF_OK: u8 = 0x20;
+}
+
+/// i16 tenths of a degree; -32768 = not readable.
+fn tenths_c(v: i16) -> Option<f32> {
+    if v == i16::MIN { None } else { Some(v as f32 / 10.0) }
+}
+
+fn to_tenths(c: Option<f32>) -> i16 {
+    c.map_or(i16::MIN, |c| (c * 10.0).round().clamp(-32767.0, 32767.0) as i16)
+}
+
+/// H7_SENSORS: temperatures and the thermal speed step.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct H7Sensors {
+    /// 0 = 520 MHz, 1 = 260 MHz, 2..4 = 260 MHz and asleep 25/50/75 %.
+    pub step: u8,
+    pub flags: u8,
+    pub awake_percent: u8,
+    pub dts_c: Option<f32>,
+    pub adc_c: Option<f32>,
+    pub max_c: Option<f32>,
+    /// 0 = not measured.
+    pub vref_mv: u16,
+    pub cpu_hz: u32,
+    pub hot_c: Option<f32>,
+    pub limit_c: Option<f32>,
+    pub critical_c: Option<f32>,
+}
+
+impl H7Sensors {
+    pub const LEN: usize = 32;
+    pub fn decode(b: &[u8]) -> CodecResult<Self> {
+        check("H7_SENSORS", b, Self::LEN)?;
+        let mut r = Rd::new(b);
+        r.skip(1);
+        Ok(Self {
+            step: r.u8(),
+            flags: r.u8(),
+            awake_percent: r.u8(),
+            dts_c: tenths_c(r.i16()),
+            adc_c: tenths_c(r.i16()),
+            max_c: tenths_c(r.i16()),
+            vref_mv: r.u16(),
+            cpu_hz: r.u32(),
+            hot_c: tenths_c(r.i16()),
+            limit_c: tenths_c(r.i16()),
+            critical_c: tenths_c(r.i16()),
+        })
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Wr::default();
+        w.u8(PAYLOAD_VERSION).u8(self.step).u8(self.flags).u8(self.awake_percent);
+        for c in [self.dts_c, self.adc_c, self.max_c] {
+            w.u16(to_tenths(c) as u16);
+        }
+        w.u16(self.vref_mv).u32(self.cpu_hz);
+        for c in [self.hot_c, self.limit_c, self.critical_c] {
+            w.u16(to_tenths(c) as u16);
+        }
+        w.zeros(10);
+        w.done()
+    }
+    pub fn flag(&self, bit: u8) -> bool {
+        self.flags & bit != 0
+    }
+    /// The hotter of the two on-chip sensors.
+    pub fn hottest_c(&self) -> Option<f32> {
+        match (self.dts_c, self.adc_c) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -1076,6 +1161,26 @@ mod tests {
         assert!(s.flag(status_flags::SD_PRESENT) && s.flag(status_flags::SD_MOUNTED));
         assert!(s.flag(status_flags::HYPERRAM_OK) && s.flag(status_flags::HYPERFLASH_OK));
         assert!(!s.flag(status_flags::BOOT_PENDING_CONFIRM));
+        let sensors = H7Sensors {
+            step: 2,
+            flags: sensor_flags::DTS_OK | sensor_flags::ADC_OK | sensor_flags::HOT,
+            awake_percent: 75,
+            dts_c: Some(91.0),
+            adc_c: Some(88.5),
+            max_c: Some(93.2),
+            vref_mv: 3001,
+            cpu_hz: 260_000_000,
+            hot_c: Some(90.0),
+            limit_c: Some(100.0),
+            critical_c: Some(115.0),
+        };
+        let wire = sensors.encode();
+        assert_eq!(wire.len(), H7Sensors::LEN);
+        assert_eq!(H7Sensors::decode(&wire).unwrap(), sensors);
+        assert_eq!(sensors.hottest_c(), Some(91.0));
+        let unread = H7Sensors { dts_c: None, adc_c: Some(40.0), ..sensors };
+        assert_eq!(H7Sensors::decode(&unread.encode()).unwrap().dts_c, None);
+        assert_eq!(unread.hottest_c(), Some(40.0));
         assert_eq!(s.encode(), b);
         // wrong version / length
         let mut bad = b.clone();

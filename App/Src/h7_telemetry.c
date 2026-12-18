@@ -7,6 +7,7 @@
  * inheriting); the SEDSnet staticlib additionally calls telemetry_lock().
  */
 #include "h7_memory_speed.h"
+#include "h7_thermal.h"
 #include "h7_telemetry.h"
 
 #include "capture.h"
@@ -272,7 +273,7 @@ static VOID telemetry_thread_entry(ULONG arg)
     }
     (void)tx_mutex_put(&s_router_mutex);
     h7_log("H7 Prototype %s up (slot %c)", H7_APP_VERSION_STRING, h7_active_slot() ? 'B' : 'A');
-    h7_log("clocks: CPU %lu MHz, flash %lu kHz, RAM %lu kHz", (unsigned long)(HAL_RCC_GetSysClockFreq() / 1000000u),
+    h7_log("clocks: CPU %lu MHz, flash %lu kHz, RAM %lu kHz", (unsigned long)(h7_cpu_hz() / 1000000u),
            (unsigned long)h7_memory_khz(OCTOSPI1), (unsigned long)h7_memory_khz(OCTOSPI2));
 
     for (;;) {
@@ -341,6 +342,16 @@ static bool publish(uint32_t type, const void *data, size_t count, size_t elem_s
 bool h7_tel_publish_bytes(uint32_t type, const void *data, size_t len)
 {
     return publish(type, data, len, 1u, SEDS_EK_UNSIGNED);
+}
+
+bool h7_tel_publish_string(uint32_t type, const char *text)
+{
+    if (!s_router || !in_thread() || !usb_link_host_connected()) return false;
+    (void)tx_mutex_get(&s_router_mutex, TX_WAIT_FOREVER);
+    const SedsResult r = seds_router_log_string_ex(s_router, type, text, strlen(text), NULL, 1);
+    (void)tx_mutex_put(&s_router_mutex);
+    if (r != SEDS_OK) s_publish_drops++;
+    return r == SEDS_OK;
 }
 
 bool h7_tel_publish_f32(uint32_t type, const float *values, size_t count)

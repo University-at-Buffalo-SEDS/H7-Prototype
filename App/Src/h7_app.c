@@ -13,6 +13,7 @@
 #include "h7_telemetry.h"
 #include "launchcore/metadata.h"
 #include "h7_memory_speed.h"
+#include "h7_thermal.h"
 #include "launchcore/storage.h"
 #include "launchcore/update.h"
 #include "leds.h"
@@ -115,6 +116,7 @@ void h7_app_early_init(void)
     s_hyperram_ok = h7_boot_hyperram_ok();
     s_hyperflash_ok = h7_boot_hyperflash_ok() && h7_storage_flash_init();
     (void)HAL_DTS_Start(&hdts);
+    h7_thermal_boot_check(); /* powers down again if a thermal shutdown has not cooled off */
     leds_init();
     dac_out_init();
     capture_init();
@@ -128,6 +130,7 @@ UINT h7_app_threadx_init(TX_BYTE_POOL *byte_pool)
     UINT st = usb_link_threadx_init(byte_pool);
     if (st == TX_SUCCESS) st = h7_telemetry_threadx_init(byte_pool);
     if (st == TX_SUCCESS) st = capture_threadx_init(byte_pool);
+    if (st == TX_SUCCESS) st = h7_thermal_threadx_init(byte_pool);
     VOID *stack = NULL;
     if (st == TX_SUCCESS) st = tx_byte_allocate(byte_pool, &stack, SERVICE_STACK, TX_NO_WAIT);
     extern VOID h7_service_thread_entry(ULONG);
@@ -154,11 +157,7 @@ static void put_f32(uint8_t *p, float f)
     put_u32(p, v);
 }
 
-static float mcu_temperature(void)
-{
-    int32_t t = 0;
-    return HAL_DTS_GetTemperature(&hdts, &t) == HAL_OK ? (float)t : NAN;
-}
+static h7_sensor_readings_t s_sensors = {NAN, NAN, NAN};
 
 static void publish_status(void)
 {
@@ -193,8 +192,8 @@ static void publish_status(void)
     put_u32(s + 20, md.slot_b_version);
     put_u32(s + 24, (uint32_t)(ext_heap_capacity() - ext_heap_used()));
     put_u32(s + 28, (uint32_t)pool_free);
-    put_f32(s + 32, mcu_temperature());
-    put_f32(s + 36, 3.3f);
+    put_f32(s + 32, s_sensors.dts_c);
+    put_f32(s + 36, s_sensors.vref_v); /* measured ADC reference, NaN until read */
     put_u32(s + 40, ts.usb_rx_frames);
     put_u32(s + 44, ts.usb_tx_frames);
     put_u32(s + 48, ts.usb_rx_errors);
@@ -203,7 +202,7 @@ static void publish_status(void)
     s[60] = (uint8_t)((h7_memory_khz(OCTOSPI1) + 500u) / 1000u);
     s[61] = (uint8_t)((h7_memory_khz(OCTOSPI2) + 500u) / 1000u);
     s[62] = sd_logger_mounted() ? (uint8_t)(sd_logger_bus_khz() / 1000u) : 0u;
-    s[63] = (uint8_t)(HAL_RCC_GetSysClockFreq() / 5000000u);
+    s[63] = (uint8_t)(h7_cpu_hz() / 5000000u);
     (void)h7_tel_publish_bytes(SEDS_DT_H7_STATUS, s, sizeof(s));
 }
 
@@ -259,7 +258,8 @@ static void confirm_boot_once(boot_confirm_reason_t reason)
 VOID h7_service_thread_entry(ULONG arg)
 {
     (void)arg;
-    uint32_t next_status = 0, next_states = 0;
+    uint32_t next_status = 0, next_states = 0, next_thermal = 0, next_sensors = 0;
+    h7_sensors_init();
     uint32_t last_hb = g_telemetry_heartbeat, last_hb_ms = h7_uptime_ms();
     uint32_t next_confirm_try = 0;
     bool was_connected = false;
@@ -281,6 +281,17 @@ VOID h7_service_thread_entry(ULONG arg)
             s_status_now = false;
             next_status = now + h7_config_get()->status_period_ms;
             publish_status();
+        }
+        if ((int32_t)(now - next_thermal) >= 0) {
+            next_thermal = now + H7_THERMAL_PERIOD_MS;
+            h7_sensors_read(&s_sensors);
+            h7_thermal_poll(&s_sensors, now);
+        }
+        if ((int32_t)(now - next_sensors) >= 0) {
+            next_sensors = now + 1000u;
+            uint8_t wire[H7_SENSORS_WIRE_SIZE];
+            h7_thermal_encode_sensors(&s_sensors, wire);
+            (void)h7_tel_publish_bytes(SEDS_DT_H7_SENSORS, wire, sizeof(wire));
         }
         if ((int32_t)(now - next_states) >= 0) {
             next_states = now + 500u;
