@@ -32,6 +32,17 @@
 #define LAUNCHCORE_FIRST_STAGE_HANDOFF 0x20000080u
 #define LAUNCHCORE_BOOTLOADER_RAM_BASE 0x24000000u
 
+/* Thermal protection in the bootloader (LaunchCore 3.3, docs/thermal.md there):
+ * the template's STM32H7 hooks read the DTS, run the CPU at 260 MHz with the
+ * buses unchanged and then pause it when hot, and power down into Standby at
+ * 115 C with RTC->BKP30R = "THOT", the application's own marker. Limits are
+ * LaunchCore's defaults, the same as App/Inc/h7_thermal.h: 90 / 100 / 85 /
+ * 115 C, back to Standby at 105 C after a thermal power-down. */
+#define LAUNCHCORE_THERMAL 1
+/* Power down at 115 C instead of only slowing down (off by default in
+ * LaunchCore). The H7 prototype is not a flight board, so it always may. */
+#define LAUNCHCORE_THERMAL_POWER_DOWN 1
+
 /* board_data tag the stm32h7_external_basic template uses for the HyperBus
  * probe results (launchcore_hyperbus_boot_facts_t), "H7HB". */
 #define H7_BOOT_INFO_HYPERBUS_TAG 0x42483748u

@@ -22,3 +22,7 @@ uint32_t h7_boot_bootloader_version(void); /* 0 when unknown */
  * (copy B) runs, +4 while it is on trial. */
 uint8_t h7_boot_bootloader_copies(void);
 bool h7_boot_hyperbus_facts(launchcore_hyperbus_boot_facts_t *out);
+/* Bootloader thermal protection (boot-info 1.1, LaunchCore 3.3 bootloaders):
+ * true when this start follows a thermal power-down the bootloader saw (it
+ * clears RTC->BKP30R itself). False with older bootloaders. */
+bool h7_boot_after_thermal_shutdown(void);

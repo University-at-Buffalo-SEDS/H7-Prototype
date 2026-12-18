@@ -170,6 +170,12 @@ set(_lc_core app_install boot_info boot_select bootloader_copies bootloader_upda
     signing_policy signing_auth provision provision_install)
 list(TRANSFORM _lc_core PREPEND "${LC}/bootloader/src/")
 list(TRANSFORM _lc_core APPEND ".c")
+# Bootloader thermal protection, LaunchCore 3.3 and later (LAUNCHCORE_THERMAL
+# in Bootloader/board_launchcore_config.h; older checkouts ignore the switch).
+if(EXISTS "${LC}/bootloader/src/thermal_boot.c")
+    list(APPEND _lc_core "${LC}/bootloader/src/thermal.c" "${LC}/bootloader/src/thermal_boot.c"
+        "${H7_LC_DRIVERS}/stm32h7/stm32h7_thermal.c")
+endif()
 set(_hal "${CMAKE_SOURCE_DIR}/Drivers/STM32H7xx_HAL_Driver/Src")
 add_executable(${H7_BOOTLOADER}
     ${_lc_core}

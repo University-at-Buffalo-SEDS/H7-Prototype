@@ -4,6 +4,9 @@
 #include "launchcore/bootloader_copies.h"
 #include "launchcore/config.h"
 #include "launchcore/image.h"
+#if __has_include("launchcore/thermal.h")
+#include "launchcore/thermal.h" /* LaunchCore 3.3 and later */
+#endif
 
 static launchcore_boot_info_t s_info;
 static bool s_read;
@@ -59,6 +62,17 @@ bool h7_boot_hyperbus_facts(launchcore_hyperbus_boot_facts_t *out)
 {
     const launchcore_boot_info_t *i = info();
     return i && launchcore_boot_info_get_board_data(i, H7_BOOT_INFO_HYPERBUS_TAG, out, sizeof(*out));
+}
+
+bool h7_boot_after_thermal_shutdown(void)
+{
+#ifdef LAUNCHCORE_THERMAL_FLAG_AFTER_SHUTDOWN
+    const launchcore_boot_info_t *i = info();
+    return i && launchcore_boot_info_has_field(i, LAUNCHCORE_BOOT_INFO_SIZE_V1_1) &&
+           (i->thermal_flags & LAUNCHCORE_THERMAL_FLAG_AFTER_SHUTDOWN) != 0u;
+#else
+    return false;
+#endif
 }
 
 /* SystemInit (LaunchCore update_lib/src/system_xip.c) asks before zeroing
