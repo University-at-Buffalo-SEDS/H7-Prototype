@@ -77,7 +77,7 @@ between the two.
 
 ## LaunchCore version
 
-`cmake/launchcore_fetch.cmake` pins LaunchCore to the `v3.1.0` release (`e50d0ba`):
+`cmake/launchcore_fetch.cmake` pins LaunchCore to the `v3.2.0` release (`f2a8d99`):
 
 - Ed25519-signed images, bundles and provisioning records;
 - a provisioning record in internal flash sector 6;

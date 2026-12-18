@@ -106,7 +106,7 @@ set_source_files_properties(${_h7_itcm_sources} TARGET_DIRECTORY h7_app
     PROPERTIES COMPILE_OPTIONS "-O2;-fno-builtin;-fno-tree-loop-distribute-patterns")
 
 # Interrupts that must be on time run from ITCM, down to the HAL: ADC and DAC DMA,
-# SD card, system tick. Needs a LaunchCore newer than 3.1.0.
+# SD card, system tick. Needs LaunchCore 3.2.0 or newer.
 set(_h7_fast_functions)
 file(STRINGS "${LC}/cmake/launchcore_stm32.cmake" _h7_can_name_functions REGEX "FAST_FUNCTIONS" LIMIT_COUNT 1)
 if(_h7_can_name_functions)
