@@ -1,12 +1,13 @@
 /* ram: HyperRAM IC2 on OCTOSPI2. flash: HyperFlash IC1 on OCTOSPI1. Both use
  * the bootloader's controller set-up (CubeMX) and HyperBus driver (LaunchCore). */
-#include "hwtest.h"
+#include "board.h"
 
 #include "launchcore/drivers/hyperbus.h"
 #include "memory_bus.h"
 #include "octospi.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #define RAM_BASE 0x70000000u
 #define RAM_BYTES (64u * 1024u * 1024u)
@@ -17,7 +18,7 @@
 /* Slowest first. 100 MHz is the most the STM32H735 allows on HyperBus (DS13312
  * table 82). The firmware starts at 52 MHz (CubeMX) and goes to 86.6 MHz if the
  * memory passes a trial (memory_bus.h). Both controllers share the kernel clock: HCLK (260 MHz) or PLL2R (200 MHz). */
-#define PLL2N 80u /* hwt_periph_clock_init(): PLL2R = 200 MHz */
+#define PLL2N 80u /* h7_periph_clock_init(): PLL2R = 200 MHz */
 
 static const struct {
     uint32_t khz;
@@ -38,6 +39,17 @@ static const struct {
 #define FIRMWARE_KHZ MEMORY_BUS_KHZ
 #define FIRMWARE_STEP 3u
 #define FAST_STEP 5u /* MEMORY_BUS_FAST_KHZ */
+#define SWEEP_MAX_KHZ 166250u /* the top of the search above the rated 100 MHz */
+
+/* Every step rises, and the last is the most this board's sweep goes to
+ * (board.json "buses"); a wrong table fails the test before any access. */
+static bool steps_ok(void)
+{
+    uint32_t khz[STEP_COUNT];
+    for (unsigned i = 0; i < STEP_COUNT; ++i) khz[i] = s_steps[i].khz;
+    if (spk_rates_rising(khz, STEP_COUNT, SWEEP_MAX_KHZ)) return true;
+    return spk_check(false, "the clock steps must rise from the slowest to " SPK_MHZ_FMT, SPK_MHZ(SWEEP_MAX_KHZ));
+}
 
 /* Latency and drive stay as the firmware has them. Nothing may access the memory. */
 static void bus_clock(OCTOSPI_TypeDef *o, unsigned step)
@@ -68,7 +80,7 @@ static void delay_window(uint32_t khz, uint32_t good)
         at += snprintf(text + at, sizeof(text) - (size_t)at, last > u ? "%s%u-%u" : "%s%u", at > 0 ? ", " : "", u, last);
         u = last;
     }
-    hwt_info(HWT_MHZ_FMT ": read delays that work: %s", HWT_MHZ(khz), text);
+    spk_info(SPK_MHZ_FMT ": read delays that work: %s", SPK_MHZ(khz), text);
 }
 
 static bool s_more_tries; /* a failure is not the limit yet */
@@ -79,12 +91,12 @@ static bool step_result(unsigned step, bool ok, const char *detail)
 {
     const uint32_t khz = s_steps[step].khz;
     if (ok || step <= FIRMWARE_STEP)
-        hwt_check(ok, HWT_MHZ_FMT "%s: %s", HWT_MHZ(khz),
+        spk_check(ok, SPK_MHZ_FMT "%s: %s", SPK_MHZ(khz),
                   step == FIRMWARE_STEP ? " (firmware, safe)" : step == FAST_STEP ? " (firmware, fast)" : "", detail);
     else
-        hwt_info("%s" HWT_MHZ_FMT " does not work: %s", s_more_tries ? "" : "LIMIT: ", HWT_MHZ(khz), detail);
-    if (ok) hwt_sweep_passed(khz);
-    hwt_sweep_step(0u, false);
+        spk_info("%s" SPK_MHZ_FMT " does not work: %s", s_more_tries ? "" : "LIMIT: ", SPK_MHZ(khz), detail);
+    if (ok) spk_sweep_passed(khz);
+    spk_sweep_step(0u, false);
     return ok;
 }
 
@@ -92,12 +104,12 @@ static bool step_result(unsigned step, bool ok, const char *detail)
 static void firmware_clock(uint32_t khz, bool (*try_max)(void))
 {
     if (khz != MEMORY_BUS_FAST_KHZ)
-        hwt_warn("the firmware will stay at " HWT_MHZ_FMT ": the fast clock did not pass its trial", HWT_MHZ(khz));
+        spk_warn("the firmware will stay at " SPK_MHZ_FMT ": the fast clock did not pass its trial", SPK_MHZ(khz));
     else if (try_max())
-        hwt_check(true, "the firmware will use " HWT_MHZ_FMT " if both memories pass", HWT_MHZ(MEMORY_BUS_MAX_KHZ));
+        spk_check(true, "the firmware will use " SPK_MHZ_FMT " if both memories pass", SPK_MHZ(MEMORY_BUS_MAX_KHZ));
     else
-        hwt_warn("the firmware will use " HWT_MHZ_FMT ": " HWT_MHZ_FMT " did not pass its trial", HWT_MHZ(khz),
-                 HWT_MHZ(MEMORY_BUS_MAX_KHZ));
+        spk_warn("the firmware will use " SPK_MHZ_FMT ": " SPK_MHZ_FMT " did not pass its trial", SPK_MHZ(khz),
+                 SPK_MHZ(MEMORY_BUS_MAX_KHZ));
 }
 
 /* ------------------------------------------------------------------ HyperRAM */
@@ -113,46 +125,7 @@ static void ram_reset(void)
 /* Uncached single accesses: data lines, address lines, byte strobes. */
 static void ram_buses(void)
 {
-    hwt_fault_t data = {0}, addr = {0}, bytes = {0};
-    volatile uint32_t *const w = (volatile uint32_t *)RAM_BASE;
-    for (unsigned bit = 0; bit < 32u; ++bit) {
-        for (unsigned inv = 0; inv < 2u; ++inv) {
-            const uint32_t v = inv ? ~(1u << bit) : 1u << bit;
-            w[0] = v;
-            w[1] = ~v; /* so a floating bus cannot echo the value back */
-            __DSB();
-            const uint32_t got = w[0];
-            if (got != v) hwt_fault_note(&data, RAM_BASE, v, got);
-        }
-    }
-    data.checked = 64u;
-    hwt_check_faults(&data, true, "data lines (walking 1 and 0)");
-
-    for (uint32_t off = 4u; off < RAM_BYTES; off <<= 1) w[off / 4u] = hwt_pattern(off);
-    w[0] = hwt_pattern(0u);
-    __DSB();
-    for (uint32_t off = 4u; off < RAM_BYTES; off <<= 1)
-    {
-        const uint32_t got = w[off / 4u];
-        addr.checked++;
-        if (got != hwt_pattern(off)) hwt_fault_note(&addr, RAM_BASE + off, hwt_pattern(off), got);
-    }
-    const uint32_t first = w[0];
-    addr.checked++;
-    if (first != hwt_pattern(0u)) hwt_fault_note(&addr, RAM_BASE, hwt_pattern(0u), first);
-    hwt_check_faults(&addr, true, "address bits (one cell per bit)");
-
-    volatile uint8_t *const b = (volatile uint8_t *)RAM_BASE;
-    for (unsigned lane = 0; lane < 4u; ++lane) {
-        w[0] = 0xFFFFFFFFu;
-        __DSB();
-        b[lane] = 0x00u;
-        __DSB();
-        const uint32_t expected = ~(0xFFu << (8u * lane)), got = w[0];
-        if (got != expected) hwt_fault_note(&bytes, RAM_BASE, expected, got);
-    }
-    bytes.checked = 4u;
-    hwt_check_faults(&bytes, true, "byte writes (RWDS masking)");
+    spk_mem_buses(RAM_BASE, RAM_BYTES, true);
 }
 
 static void ram_fill(bool invert, uint32_t from, uint32_t bytes)
@@ -160,21 +133,21 @@ static void ram_fill(bool invert, uint32_t from, uint32_t bytes)
     volatile uint32_t *const w = (volatile uint32_t *)RAM_BASE;
     const uint32_t x = invert ? 0xFFFFFFFFu : 0u;
     for (uint32_t i = from / 4u; i < (from + bytes) / 4u; ++i) {
-        w[i] = hwt_pattern(4u * i) ^ x;
-        if ((i & 0xFFFFFu) == 0u) hwt_alive();
+        w[i] = spk_pattern(4u * i) ^ x;
+        if ((i & 0xFFFFFu) == 0u) spk_alive();
     }
     SCB_CleanInvalidateDCache(); /* everything read next comes from the chip */
 }
 
-static void ram_verify(hwt_fault_t *f, bool invert, uint32_t from, uint32_t bytes)
+static void ram_verify(spk_fault_t *f, bool invert, uint32_t from, uint32_t bytes)
 {
     const volatile uint32_t *const w = (const volatile uint32_t *)RAM_BASE;
     const uint32_t x = invert ? 0xFFFFFFFFu : 0u;
     f->checked += bytes / 4u;
     for (uint32_t i = from / 4u; i < (from + bytes) / 4u; ++i) {
-        const uint32_t expected = hwt_pattern(4u * i) ^ x, got = w[i];
-        if (got != expected) hwt_fault_note(f, RAM_BASE + 4u * i, expected, got);
-        if ((i & 0xFFFFFu) == 0u) hwt_alive();
+        const uint32_t expected = spk_pattern(4u * i) ^ x, got = w[i];
+        if (got != expected) spk_fault_note(f, RAM_BASE + 4u * i, expected, got);
+        if ((i & 0xFFFFFu) == 0u) spk_alive();
     }
 }
 
@@ -194,10 +167,10 @@ static unsigned s_ram_tune;
 /* Chip reset, new clock, configuration register, quick memory test. */
 static hb_status_t ram_start(unsigned step)
 {
-    hwt_unmap_hyperram();
+    h7_unmap_hyperram();
     bus_clock(OCTOSPI2, step);
     ram_reset();
-    hwt_map_hyperram(false);
+    h7_map_hyperram(false);
     hb_ram_params_t params = HB_RAM_PARAMS_IS66WVH64M8;
     if (s_ram_tunes[s_ram_tune].latency == 7u) {
         params.cr0_value = 0x8F2Fu;
@@ -236,14 +209,14 @@ static void ram_diagnose(unsigned step)
 {
     const bool invert = (step & 1u) != 0u;
     for (uint32_t unit = 0u; unit <= 4u; ++unit) {
-        hwt_fault_t f = {0};
-        hwt_doing("reading the same data with read delay %lu", (unsigned long)unit);
+        spk_fault_t f = {0};
+        spk_doing("reading the same data with read delay %lu", (unsigned long)unit);
         SCB_CleanInvalidateDCache();
         memory_bus_ram_delay(unit);
         hb_ram_enter_mmap();
         ram_verify(&f, invert, 0u, RAM_BYTES);
-        hwt_info("read delay %lu%s: " HWT_WORDS_FMT ", first at 0x%08lX, bad bits 0x%08lX", (unsigned long)unit,
-                 unit == 2u ? " (firmware)" : "", HWT_WORDS(&f), (unsigned long)f.first_addr, (unsigned long)f.bad_bits);
+        spk_info("read delay %lu%s: " SPK_WORDS_FMT ", first at 0x%08lX, bad bits 0x%08lX", (unsigned long)unit,
+                 unit == 2u ? " (firmware)" : "", SPK_WORDS(&f), (unsigned long)f.first_addr, (unsigned long)f.bad_bits);
     }
 }
 
@@ -252,8 +225,8 @@ static bool ram_step(unsigned step)
     char detail[120];
     const bool headroom = step > FIRMWARE_STEP, invert = (step & 1u) != 0u;
     const uint32_t khz = s_steps[step].khz;
-    hwt_doing(HWT_MHZ_FMT ": chip reset, configuration, quick memory test", HWT_MHZ(khz));
-    hwt_sweep_step(khz, headroom);
+    spk_doing(SPK_MHZ_FMT ": chip reset, configuration, quick memory test", SPK_MHZ(khz));
+    spk_sweep_step(khz, headroom);
     const hb_status_t st = ram_start(step);
     if (st != HB_OK) {
         (void)snprintf(detail, sizeof(detail), "configuration or quick memory test failed (status %d)", (int)st);
@@ -264,23 +237,23 @@ static bool ram_step(unsigned step)
     /* Up to the firmware's clock the first and last 4 MiB (all of it follows);
      * above it, everything. */
     const uint32_t part = headroom ? RAM_BYTES : 4u * 1024u * 1024u;
-    hwt_fault_t f = {0};
-    hwt_map_hyperram(true);
-    hwt_doing(HWT_MHZ_FMT ": writing %lu MiB", HWT_MHZ(khz), headroom ? 64ul : 8ul);
+    spk_fault_t f = {0};
+    h7_map_hyperram(true);
+    spk_doing(SPK_MHZ_FMT ": writing %lu MiB", SPK_MHZ(khz), headroom ? 64ul : 8ul);
     const uint32_t t0 = HAL_GetTick();
     ram_fill(invert, 0u, part);
     if (!headroom) ram_fill(invert, RAM_BYTES - part, part);
     const uint32_t write_ms = HAL_GetTick() - t0;
-    hwt_doing(HWT_MHZ_FMT ": reading it back", HWT_MHZ(khz));
+    spk_doing(SPK_MHZ_FMT ": reading it back", SPK_MHZ(khz));
     const uint32_t t1 = HAL_GetTick();
     ram_verify(&f, invert, 0u, part);
     if (!headroom) ram_verify(&f, invert, RAM_BYTES - part, part);
     const uint32_t t2 = HAL_GetTick(), bytes = headroom ? part : 2u * part;
-    (void)snprintf(detail, sizeof(detail), "%lu MiB, " HWT_WORDS_FMT ", write %lu MB/s, read %lu MB/s",
-                   (unsigned long)(bytes >> 20), HWT_WORDS(&f), mb_per_s(bytes, write_ms),
+    (void)snprintf(detail, sizeof(detail), "%lu MiB, " SPK_WORDS_FMT ", write %lu MB/s, read %lu MB/s",
+                   (unsigned long)(bytes >> 20), SPK_WORDS(&f), mb_per_s(bytes, write_ms),
                    mb_per_s(bytes, t2 - t1));
     const bool ok = step_result(step, f.errors == 0u, detail);
-    hwt_fault_details(&f, true);
+    spk_fault_details(&f, true);
     if (!ok && headroom) ram_diagnose(step);
     if (headroom) delay_window(khz, memory_bus_ram_window());
     return ok;
@@ -291,51 +264,52 @@ static bool ram_full(void)
 {
     bool ok = true;
     for (unsigned pass = 0; pass < 2u; ++pass) {
-        hwt_fault_t f = {0};
-        hwt_doing("all 64 MiB: writing %s", pass == 0u ? "the address pattern" : "its inverse");
+        spk_fault_t f = {0};
+        spk_doing("all 64 MiB: writing %s", pass == 0u ? "the address pattern" : "its inverse");
         const uint32_t t0 = HAL_GetTick();
         ram_fill(pass == 1u, 0u, RAM_BYTES);
         const uint32_t t1 = HAL_GetTick();
         if (pass == 1u) {
-            hwt_doing("all 64 MiB: holding the data for 3 s (refresh)");
+            spk_doing("all 64 MiB: holding the data for 3 s (refresh)");
             HAL_Delay(3000u);
         }
-        hwt_doing("all 64 MiB: reading it back");
+        spk_doing("all 64 MiB: reading it back");
         const uint32_t t2 = HAL_GetTick();
         ram_verify(&f, pass == 1u, 0u, RAM_BYTES);
         const uint32_t t3 = HAL_GetTick();
-        ok = hwt_check_faults(&f, true, pass == 0u ? "all 64 MiB, address pattern" : "all 64 MiB, inverted, after 3 s") && ok;
-        hwt_info("write %lu MB/s, read %lu MB/s", mb_per_s(RAM_BYTES, t1 - t0), mb_per_s(RAM_BYTES, t3 - t2));
+        ok = spk_check_faults(&f, true, pass == 0u ? "all 64 MiB, address pattern" : "all 64 MiB, inverted, after 3 s") && ok;
+        spk_info("write %lu MB/s, read %lu MB/s", mb_per_s(RAM_BYTES, t1 - t0), mb_per_s(RAM_BYTES, t3 - t2));
     }
     return ok;
 }
 
 void test_ram_run(void)
 {
+    if (!steps_ok()) return;
     ram_reset();
-    hwt_unmap_hyperram();
+    h7_unmap_hyperram();
     hb_cycle_counter_init();
     MX_OCTOSPI2_Init();
-    if (!hwt_check(hwt_mx_ok(), "OCTOSPI2 controller initialises")) return;
+    if (!spk_check(h7_mx_ok(), "OCTOSPI2 controller initialises")) return;
     memory_bus_read_delay(OCTOSPI2, FIRMWARE_KHZ);
-    hwt_info("if the board resets here, the RAM does not answer at all (no RWDS strobe)");
-    if (!hwt_clock_ok()) {
+    spk_info("if the board resets here, the RAM does not answer at all (no RWDS strobe)");
+    if (!h7_clock_ok()) {
         /* The steps assume 520 MHz. Still test it, at whatever HCLK / 5 is. */
-        hwt_skip("clock sweep not run: the 25 MHz oscillator is not running");
-        hwt_map_hyperram(false);
-        hwt_check(hb_ram_configure(NULL) == HB_OK, "configuration register and quick memory test");
+        spk_skip("clock sweep not run: the 25 MHz oscillator is not running");
+        h7_map_hyperram(false);
+        spk_check(hb_ram_configure(NULL) == HB_OK, "configuration register and quick memory test");
         ram_buses();
-        hwt_unmap_hyperram();
+        h7_unmap_hyperram();
         return;
     }
     bool ok = true;
     for (unsigned step = 0; ok && step <= FIRMWARE_STEP; ++step) ok = ram_step(step);
     if (ok) {
-        hwt_map_hyperram(false);
+        h7_map_hyperram(false);
         ram_buses();
-        hwt_map_hyperram(true);
+        h7_map_hyperram(true);
         ok = ram_full();
-        hwt_info("faster, to find the limit (a watchdog reset here is not a fault):");
+        spk_info("faster, to find the limit (a watchdog reset here is not a fault):");
         bool compensated = false;
         for (unsigned step = FIRMWARE_STEP + 1u; ok && step < STEP_COUNT; ++step) {
             const bool tunable = s_steps[step].khz > MEMORY_BUS_MAX_KHZ;
@@ -346,9 +320,9 @@ void test_ram_run(void)
                 if (++s_ram_tune == RAM_TUNES) {
                     s_ram_tune = 0u;
                     compensated = true;
-                    hwt_info("I/O compensation on: %s", io_compensation(true) ? "ready" : "NOT READY");
+                    spk_info("I/O compensation on: %s", io_compensation(true) ? "ready" : "NOT READY");
                 }
-                hwt_info("next: read delay %u, latency %u", s_ram_tunes[s_ram_tune].unit, s_ram_tunes[s_ram_tune].latency);
+                spk_info("next: read delay %u, latency %u", s_ram_tunes[s_ram_tune].unit, s_ram_tunes[s_ram_tune].latency);
             }
         }
         s_more_tries = false;
@@ -357,9 +331,9 @@ void test_ram_run(void)
         if (ram_start(FIRMWARE_STEP) == HB_OK)
             firmware_clock(memory_bus_ram_speed_up(), memory_bus_ram_try_max);
     }
-    hwt_unmap_hyperram();
+    h7_unmap_hyperram();
     bus_clock(OCTOSPI2, FIRMWARE_STEP);
-    hwt_periph_clock_init(); /* the trial at 100 MHz stopped PLL2; ADC and SD need it */
+    h7_periph_clock_init(); /* the trial at 100 MHz stopped PLL2; ADC and SD need it */
 }
 
 /* ------------------------------------------------------------------ HyperFlash */
@@ -376,13 +350,13 @@ static uint32_t flash_word(uint32_t offset)
 }
 
 /* Compares the test sector with the pattern (or with blank). */
-static hwt_fault_t flash_compare(bool blank, uint32_t x)
+static spk_fault_t flash_compare(bool blank, uint32_t x)
 {
-    hwt_fault_t f = {.checked = FLASH_SECTOR / 4u};
+    spk_fault_t f = {.checked = FLASH_SECTOR / 4u};
     hb_flash_enter_mmap();
     for (uint32_t off = FLASH_TEST_OFFSET; off < FLASH_TEST_OFFSET + FLASH_SECTOR; off += 4u) {
-        const uint32_t expected = blank ? 0xFFFFFFFFu : hwt_pattern(off) ^ x, got = flash_word(off);
-        if (got != expected) hwt_fault_note(&f, FLASH_MAP + off, expected, got);
+        const uint32_t expected = blank ? 0xFFFFFFFFu : spk_pattern(off) ^ x, got = flash_word(off);
+        if (got != expected) spk_fault_note(&f, FLASH_MAP + off, expected, got);
     }
     hb_flash_exit_mmap();
     return f;
@@ -392,10 +366,10 @@ static hb_status_t flash_program(uint32_t x)
 {
     static uint32_t page[FLASH_PAGE / 4u];
     for (uint32_t off = FLASH_TEST_OFFSET; off < FLASH_TEST_OFFSET + FLASH_SECTOR; off += FLASH_PAGE) {
-        for (uint32_t i = 0; i < FLASH_PAGE / 4u; ++i) page[i] = hwt_pattern(off + 4u * i) ^ x;
+        for (uint32_t i = 0; i < FLASH_PAGE / 4u; ++i) page[i] = spk_pattern(off + 4u * i) ^ x;
         const hb_status_t st = hb_flash_program_page(off, (const uint8_t *)page, FLASH_PAGE);
         if (st != HB_OK) return st;
-        hwt_alive();
+        spk_alive();
     }
     return HB_OK;
 }
@@ -408,11 +382,11 @@ static void flash_aliases(uint32_t x)
     for (uint32_t bit = FLASH_SECTOR; bit < 0x04000000u; bit <<= 1) {
         bool same = true;
         for (uint32_t off = 0; off < 32u; off += 4u)
-            same = same && flash_word((FLASH_TEST_OFFSET ^ bit) + off) == (hwt_pattern(FLASH_TEST_OFFSET + off) ^ x);
+            same = same && flash_word((FLASH_TEST_OFFSET ^ bit) + off) == (spk_pattern(FLASH_TEST_OFFSET + off) ^ x);
         if (same) aliased |= bit;
     }
     hb_flash_exit_mmap();
-    hwt_check(aliased == 0u, "high address bits are distinct (aliased: 0x%08lX)", (unsigned long)aliased);
+    spk_check(aliased == 0u, "high address bits are distinct (aliased: 0x%08lX)", (unsigned long)aliased);
 }
 
 static uint32_t flash_step_xor(unsigned step)
@@ -424,49 +398,49 @@ static bool flash_step(unsigned step)
 {
     char detail[120];
     const uint32_t x = flash_step_xor(step), khz = s_steps[step].khz;
-    hwt_doing(HWT_MHZ_FMT ": chip reset, ID%s", HWT_MHZ(khz), step > 0u ? ", reading what the slower step wrote" : "");
-    hwt_sweep_step(khz, step > FIRMWARE_STEP);
+    spk_doing(SPK_MHZ_FMT ": chip reset, ID%s", SPK_MHZ(khz), step > 0u ? ", reading what the slower step wrote" : "");
+    spk_sweep_step(khz, step > FIRMWARE_STEP);
     hb_flash_exit_mmap();
     bus_clock(OCTOSPI1, step);
     (void)memory_flash_start();
     if (hb_flash_probe(NULL) != HB_OK) return step_result(step, false, "the chip does not answer with its ID");
     if (step == 0u)
-        hwt_info("ID 0x%04X 0x%04X 0x%04X, %s latency, status 0x%04X", g_hb_flash.id[0], g_hb_flash.id[1],
+        spk_info("ID 0x%04X 0x%04X 0x%04X, %s latency, status 0x%04X", g_hb_flash.id[0], g_hb_flash.id[1],
                  g_hb_flash.id[2], g_hb_flash.variable_latency ? "variable" : "fixed", hb_flash_read_status());
     /* Read what the slower step wrote before erasing anything, so that no erase
      * or program command goes out on a clock that garbles addresses. */
-    hwt_fault_t f = {0};
+    spk_fault_t f = {0};
     if (step > 0u) f = flash_compare(false, flash_step_xor(step - 1u));
     if (f.errors != 0u) {
-        (void)snprintf(detail, sizeof(detail), "reading the previous data: " HWT_WORDS_FMT, HWT_WORDS(&f));
+        (void)snprintf(detail, sizeof(detail), "reading the previous data: " SPK_WORDS_FMT, SPK_WORDS(&f));
         const bool ok = step_result(step, false, detail);
-        hwt_fault_details(&f, true);
+        spk_fault_details(&f, true);
         return ok;
     }
-    hwt_doing(HWT_MHZ_FMT ": erasing 256 KiB", HWT_MHZ(khz));
+    spk_doing(SPK_MHZ_FMT ": erasing 256 KiB", SPK_MHZ(khz));
     const uint32_t t0 = HAL_GetTick();
     hb_status_t st = hb_flash_erase_sector_blocking(FLASH_TEST_OFFSET);
     const uint32_t t1 = HAL_GetTick();
-    hwt_alive();
+    spk_alive();
     if (st != HB_OK) {
         (void)snprintf(detail, sizeof(detail), "erase failed (status %d, %lu ms)", (int)st, (unsigned long)(t1 - t0));
         return step_result(step, false, detail);
     }
     f = flash_compare(true, 0u);
     const bool blank = f.errors == 0u;
-    if (blank) hwt_doing(HWT_MHZ_FMT ": blank; programming 256 KiB", HWT_MHZ(khz));
+    if (blank) spk_doing(SPK_MHZ_FMT ": blank; programming 256 KiB", SPK_MHZ(khz));
     const uint32_t t2 = HAL_GetTick();
     if (blank) st = flash_program(x);
     const uint32_t t3 = HAL_GetTick();
     if (blank && st == HB_OK) {
-        hwt_doing(HWT_MHZ_FMT ": reading it back", HWT_MHZ(khz));
+        spk_doing(SPK_MHZ_FMT ": reading it back", SPK_MHZ(khz));
         f = flash_compare(false, x);
     }
-    (void)snprintf(detail, sizeof(detail), "erase %lu ms%s, program %lu ms (status %d), " HWT_WORDS_FMT,
+    (void)snprintf(detail, sizeof(detail), "erase %lu ms%s, program %lu ms (status %d), " SPK_WORDS_FMT,
                    (unsigned long)(t1 - t0), blank ? "" : " but NOT BLANK", (unsigned long)(t3 - t2), (int)st,
-                   HWT_WORDS(&f));
+                   SPK_WORDS(&f));
     const bool ok = step_result(step, blank && st == HB_OK && f.errors == 0u, detail);
-    hwt_fault_details(&f, true);
+    spk_fault_details(&f, true);
     if (ok && step > FIRMWARE_STEP) {
         hb_flash_enter_mmap();
         delay_window(khz, memory_bus_flash_window(FLASH_TEST_OFFSET, FLASH_TEST_OFFSET + FLASH_SECTOR / 2u));
@@ -481,19 +455,19 @@ static void flash_open_drain(GPIO_TypeDef *port, uint32_t pin, const char *name,
 {
     GPIO_InitTypeDef g = {.Pin = pin, .Mode = GPIO_MODE_INPUT, .Pull = GPIO_PULLUP, .Speed = GPIO_SPEED_FREQ_LOW};
     HAL_GPIO_Init(port, &g);
-    hwt_delay_us(100u);
+    spk_delay_us(100u);
     const bool up = HAL_GPIO_ReadPin(port, pin) == GPIO_PIN_SET;
     g.Pull = GPIO_PULLDOWN;
     HAL_GPIO_Init(port, &g);
-    hwt_delay_us(100u);
+    spk_delay_us(100u);
     const bool held = HAL_GPIO_ReadPin(port, pin) == GPIO_PIN_SET;
     g.Pull = GPIO_NOPULL;
     HAL_GPIO_Init(port, &g);
     const char *const level = !up ? "LOW (held by the chip, or a short to GND)" : held ? "high (idle)"
                                                                                : "pull-up not felt at the pin";
-    if (needed || (up && held)) hwt_check(up && held, "%s: %s", name, level);
-    else hwt_warn("%s: %s; the flash works without it", name, level);
-    if (up && !held) hwt_info("%s", no_pull_up);
+    if (needed || (up && held)) spk_check(up && held, "%s: %s", name, level);
+    else spk_warn("%s: %s; the flash works without it", name, level);
+    if (up && !held) spk_info("%s", no_pull_up);
 }
 
 static bool flash_try_max(void)
@@ -503,40 +477,41 @@ static bool flash_try_max(void)
 
 void test_flash_run(void)
 {
-    hwt_map_hyperflash();
+    if (!steps_ok()) return;
+    h7_map_hyperflash();
     hb_cycle_counter_init();
     MX_OCTOSPI1_Init();
-    if (!hwt_check(hwt_mx_ok(), "OCTOSPI1 controller initialises")) return;
+    if (!spk_check(h7_mx_ok(), "OCTOSPI1 controller initialises")) return;
     memory_bus_read_delay(OCTOSPI1, FIRMWARE_KHZ);
     const memory_flash_state_t state = memory_flash_start();
     flash_open_drain(FLASH_RSTOn_GPIO_Port, FLASH_RSTOn_Pin, "RSTO#",
                      "bad joint at R32 or under U1, or a wrong part", true);
     flash_open_drain(FLASH_INTn_GPIO_Port, FLASH_INTn_Pin, "INT#",
                      "expected on rev A: FLASH_INT# is not routed to the STM32 (PD15)", false);
-    if (state == MEMORY_FLASH_NO_SPI) hwt_info("no answer in SPI mode: a part that starts in HyperBus mode, or a dead chip");
+    if (state == MEMORY_FLASH_NO_SPI) spk_info("no answer in SPI mode: a part that starts in HyperBus mode, or a dead chip");
     if (state == MEMORY_FLASH_SWITCHED || state == MEMORY_FLASH_SWITCH_FAILED)
-        hwt_check(state == MEMORY_FLASH_SWITCHED, "chip answers in SPI mode and switches to HyperBus");
+        spk_check(state == MEMORY_FLASH_SWITCHED, "chip answers in SPI mode and switches to HyperBus");
     const bool strobe = memory_flash_usable(state) || state == MEMORY_FLASH_SWITCH_FAILED;
-    if (!hwt_check(strobe, "data strobe DS (PC5) %s", strobe ? "is free" : state == MEMORY_FLASH_DS_LOW
+    if (!spk_check(strobe, "data strobe DS (PC5) %s", strobe ? "is free" : state == MEMORY_FLASH_DS_LOW
                    ? "is STUCK LOW" : "is STUCK HIGH")) {
-        hwt_info("short to %s: look under U1 (ball M7) and under IC1 (ball C3)", state == MEMORY_FLASH_DS_LOW ? "GND" : "3V3D");
-        hwt_info("nothing else is tested: every read waits for DS and would hang");
+        spk_info("short to %s: look under U1 (ball M7) and under IC1 (ball C3)", state == MEMORY_FLASH_DS_LOW ? "GND" : "3V3D");
+        spk_info("nothing else is tested: every read waits for DS and would hang");
         return;
     }
     if (state == MEMORY_FLASH_SWITCH_FAILED) return;
-    hwt_info("if the board resets here, the flash does not answer at all (no DS strobe)");
-    if (!hwt_clock_ok()) {
-        hwt_skip("only the ID is checked: the 25 MHz oscillator is not running");
-        hwt_check(hb_flash_probe(NULL) == HB_OK, "S26HL512T answers with its ID");
+    spk_info("if the board resets here, the flash does not answer at all (no DS strobe)");
+    if (!h7_clock_ok()) {
+        spk_skip("only the ID is checked: the 25 MHz oscillator is not running");
+        spk_check(hb_flash_probe(NULL) == HB_OK, "S26HL512T answers with its ID");
         return;
     }
-    hwt_info("testing the sector at 0x%08lX; the firmware slots are not touched",
+    spk_info("testing the sector at 0x%08lX; the firmware slots are not touched",
              (unsigned long)(FLASH_MAP + FLASH_TEST_OFFSET));
     bool ok = true;
     for (unsigned step = 0; ok && step <= FIRMWARE_STEP; ++step) ok = flash_step(step);
     if (!ok) return;
     flash_aliases(flash_step_xor(FIRMWARE_STEP));
-    hwt_info("faster, to find the limit (a watchdog reset here is not a fault):");
+    spk_info("faster, to find the limit (a watchdog reset here is not a fault):");
     for (unsigned step = FIRMWARE_STEP + 1u; ok && step < STEP_COUNT; ++step) ok = flash_step(step);
 
     /* On the sector that still holds the pattern of the last step. */
@@ -549,11 +524,80 @@ void test_flash_run(void)
     }
 
     /* Leave it blank, at the firmware's clock. */
-    hwt_doing("back to the firmware's clock, erasing the test sector");
+    spk_doing("back to the firmware's clock, erasing the test sector");
     hb_flash_exit_mmap();
     bus_clock(OCTOSPI1, FIRMWARE_STEP);
     (void)memory_flash_start();
-    hwt_check(hb_flash_probe(NULL) == HB_OK && hb_flash_erase_sector_blocking(FLASH_TEST_OFFSET) == HB_OK,
+    spk_check(hb_flash_probe(NULL) == HB_OK && hb_flash_erase_sector_blocking(FLASH_TEST_OFFSET) == HB_OK,
               "back at the firmware's clock, test sector erased");
-    hwt_periph_clock_init(); /* as in test_ram_run() */
+    h7_periph_clock_init(); /* as in test_ram_run() */
+}
+
+/* ------------------------------------------------------------------ memory benchmark */
+
+/* For the "memory" benchmark, after the ram/flash tests passed: both memories at
+ * the firmware's start clock, mapped as the application maps them. */
+bool h7_ram_bench_prepare(void)
+{
+    s_ram_tune = 0u;
+    if (ram_start(FIRMWARE_STEP) != HB_OK) return false;
+    h7_map_hyperram_exec();
+    spk_info("HyperRAM at " SPK_MHZ_FMT " (the firmware's start clock), cached", SPK_MHZ(FIRMWARE_KHZ));
+    return true;
+}
+
+void h7_ram_bench_finish(void)
+{
+    h7_unmap_hyperram();
+    bus_clock(OCTOSPI2, FIRMWARE_STEP);
+    h7_periph_clock_init();
+}
+
+static bool s_flash_placed;
+
+bool h7_flash_bench_prepare(void)
+{
+    s_flash_placed = false;
+    h7_map_hyperflash();
+    hb_flash_exit_mmap();
+    bus_clock(OCTOSPI1, FIRMWARE_STEP);
+    (void)memory_flash_start();
+    if (hb_flash_probe(NULL) != HB_OK) return false;
+    hb_flash_enter_mmap();
+    h7_map_hyperflash_xip();
+    spk_info("HyperFlash at " SPK_MHZ_FMT " (the firmware's start clock), XIP mapping as the application uses",
+             SPK_MHZ(FIRMWARE_KHZ));
+    return true;
+}
+
+/* The exec kernel goes into the test sector (past both firmware slots), which
+ * the flash test left blank; finish erases it again. */
+uintptr_t h7_flash_bench_place(const void *code, uint32_t len)
+{
+    static uint32_t page[FLASH_PAGE / 4u];
+    h7_map_hyperflash();
+    hb_flash_exit_mmap();
+    if (len > FLASH_SECTOR || hb_flash_erase_sector_blocking(FLASH_TEST_OFFSET) != HB_OK) return 0u;
+    s_flash_placed = true;
+    spk_alive();
+    for (uint32_t off = 0; off < len; off += FLASH_PAGE) {
+        memset(page, 0xFF, sizeof(page));
+        memcpy(page, (const uint8_t *)code + off, len - off < FLASH_PAGE ? len - off : FLASH_PAGE);
+        if (hb_flash_program_page(FLASH_TEST_OFFSET + off, (const uint8_t *)page, FLASH_PAGE) != HB_OK) return 0u;
+    }
+    hb_flash_enter_mmap();
+    h7_map_hyperflash_xip();
+    SCB_InvalidateICache();
+    return FLASH_MAP + FLASH_TEST_OFFSET;
+}
+
+void h7_flash_bench_finish(void)
+{
+    h7_map_hyperflash();
+    hb_flash_exit_mmap();
+    if (s_flash_placed) {
+        spk_doing("erasing the test sector again");
+        spk_check(hb_flash_erase_sector_blocking(FLASH_TEST_OFFSET) == HB_OK, "test sector erased after the exec run");
+    }
+    s_flash_placed = false;
 }

@@ -2,6 +2,7 @@
 and the real host code with a stand-in for OpenOCD between them. No hardware."""
 import ctypes
 import io
+import json
 import os
 import re
 import socketserver
@@ -201,23 +202,6 @@ class Rings(BoardCase):
         with self.assertRaisesRegex(swd_link.SwdError, "OpenOCD stopped: gone"):
             self.link.read(1)
 
-    def test_hwtest_command_reads_the_report_over_swd(self):
-        self.board.swd_link_init(False)
-        self.print(b"HWTEST RESULT: FAIL (the run before)\r\n")
-        reset = self.link.reset
-
-        def restart():
-            reset()
-            self.assertNotEqual(self.raw()[:10], b"SEGGER RTT")
-            self.board.swd_link_init(False)
-            self.print(b"HWTEST START: H7 Prototype hardware test, 1 test(s): leds\r\nHWTEST RESULT: PASS (1 passed)\r\n")
-        self.link.reset = restart
-        out = io.StringIO()
-        with mock.patch.object(swd_link, "open_link", return_value=self.link) as opened, redirect_stdout(out):
-            self.assertEqual(build.hwtest_monitor("swd", ["never run"], ["leds"], False, connect="port=SWD"), "PASS")
-        self.assertEqual(opened.call_args.args[0], "port=SWD")
-        self.assertNotIn("the run before", out.getvalue())
-
 
 @unittest.skipIf(LAUNCHCORE is None, "LaunchCore not fetched yet")
 class Recovery(BoardCase):
@@ -294,8 +278,13 @@ class Commands(unittest.TestCase):
         port = (REPO_ROOT / "Bootloader" / "board_port.c").read_text()
         deinit = port[port.index("void launchcore_board_recovery_deinit"):]
         self.assertIn("swd_link_close();", deinit)  # before the application gets DTCM
-        ram_test = (REPO_ROOT / "HwTest" / "Src" / "test_h7.c").read_text()
-        self.assertIn("SWD_LINK_BASE - 0x20000000u", ram_test)  # the RAM test leaves the rings alone
+        # The hardware test image (SparkCore) keeps its rings where the bootloader has them,
+        # and its RAM test leaves them alone.
+        ram_test = (REPO_ROOT / "HwTest" / "src" / "test_h7.c").read_text()
+        self.assertIn("SPK_SWD_BASE - 0x20000000u", ram_test)
+        header = (REPO_ROOT / "Bootloader" / "swd_link.h").read_text()
+        base = int(re.search(r"#define SWD_LINK_BASE (0x[0-9A-Fa-f]+)u", header).group(1), 16)
+        self.assertEqual(int(json.loads((REPO_ROOT / "HwTest" / "board.json").read_text())["swd_link_base"], 16), base)
 
 
 if __name__ == "__main__":

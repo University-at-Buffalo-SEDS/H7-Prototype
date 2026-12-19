@@ -1,5 +1,5 @@
 /* sd, can, header, uart, usb. */
-#include "hwtest.h"
+#include "board.h"
 
 #include "fdcan.h"
 #include "sdmmc.h"
@@ -30,68 +30,102 @@ static bool sd_write(const uint8_t *data, uint32_t block, uint32_t count)
     return HAL_SD_WriteBlocks(&hsd1, data, block, count, 1000u) == HAL_OK && sd_ready();
 }
 
+static uint32_t s_sd_card_blocks; /* 0 until the sd test found a card */
+
+/* For the storage benchmark: blocks below the sd test's own (the card's last
+ * 4 KiB), which the benchmark saves and puts back. */
+uint32_t h7_sd_scratch(uint32_t count)
+{
+    return s_sd_card_blocks > SD_BLOCKS + count ? s_sd_card_blocks - SD_BLOCKS - count : UINT32_MAX;
+}
+
+bool h7_sd_read(uint32_t block, uint8_t *data, uint32_t count)
+{
+    return sd_read(data, block, count);
+}
+
+bool h7_sd_write(uint32_t block, const uint8_t *data, uint32_t count)
+{
+    return sd_write(data, block, count);
+}
+
+static const uint32_t s_sd_khz[] = {5000u, 12500u, 25000u, 50000u};
+static const uint32_t s_sd_div[] = {20u, 8u, 4u, 2u};
+#define SD_STEPS (sizeof(s_sd_khz) / sizeof(s_sd_khz[0]))
+#define SD_MAX_KHZ 50000u
+
+typedef struct {
+    uint8_t *data, *back;
+    uint32_t block;
+    bool failed;
+} sd_sweep_t;
+
+static spk_step_t sd_step(void *arg, unsigned s)
+{
+    sd_sweep_t *c = arg;
+    const uint32_t khz = s_sd_khz[s];
+    spk_doing(SPK_MHZ_FMT ": reading 1 MiB, writing 4 KiB", SPK_MHZ(khz));
+    if (khz > 25000u && HAL_SD_ConfigSpeedBusOperation(&hsd1, SDMMC_SPEED_MODE_HIGH) != HAL_OK) {
+        spk_warn("this card has no High Speed mode; the bus stays at 25 MHz");
+        return SPK_STEP_STOP;
+    }
+    /* Flow control: an interrupt may hold up this polled transfer. */
+    MODIFY_REG(SDMMC1->CLKCR, SDMMC_CLKCR_CLKDIV, s_sd_div[s] | SDMMC_CLKCR_HWFC_EN);
+    bool ok = true;
+    const uint32_t t0 = HAL_GetTick();
+    for (uint32_t i = 0; ok && i < 256u; ++i) {
+        ok = sd_read(c->back, i * SD_BLOCKS, SD_BLOCKS);
+        spk_alive();
+    }
+    const uint32_t ms = HAL_GetTick() - t0;
+    for (uint32_t i = 0; i < SD_BLOCKS * 512u; ++i) c->data[i] = (uint8_t)~c->data[i]; /* another pattern each time */
+    ok = ok && sd_write(c->data, c->block, SD_BLOCKS) && sd_read(c->back, c->block, SD_BLOCKS) &&
+         memcmp(c->data, c->back, SD_BLOCKS * 512u) == 0;
+    spk_check(ok, SPK_MHZ_FMT ": read 1 MiB at %lu kB/s, write and verify 4 KiB (HAL error 0x%08lX)", SPK_MHZ(khz),
+              (unsigned long)(1048576u / (ms + 1u)), (unsigned long)hsd1.ErrorCode);
+    c->failed = !ok;
+    return ok ? SPK_STEP_PASS : SPK_STEP_FAIL;
+}
+
 void test_sd_run(void)
 {
     if (HAL_GPIO_ReadPin(SD_CARD_DET_GPIO_Port, SD_CARD_DET_Pin) != GPIO_PIN_RESET) {
-        hwt_skip("card detect (PG2) is high: no card in J7");
+        spk_skip("card detect (PG2) is high: no card in J7");
         return;
     }
-    hwt_check(true, "card detected");
-    if (!hwt_clock_ok()) {
-        hwt_check(false, "needs the 25 MHz oscillator (SDMMC clock comes from PLL2)");
+    spk_check(true, "card detected");
+    if (!h7_clock_ok()) {
+        spk_check(false, "needs the 25 MHz oscillator (SDMMC clock comes from PLL2)");
         return;
     }
-    hwt_doing("initialising the card");
+    spk_doing("initialising the card");
     MX_SDMMC1_SD_Init();
     HAL_SD_CardInfoTypeDef info = {0};
-    if (!hwt_check(hwt_mx_ok() && sd_ready() && HAL_SD_GetCardInfo(&hsd1, &info) == HAL_OK,
+    if (!spk_check(h7_mx_ok() && sd_ready() && HAL_SD_GetCardInfo(&hsd1, &info) == HAL_OK,
                    "card initialises on the 4-bit bus (HAL error 0x%08lX)", (unsigned long)hsd1.ErrorCode))
         return;
-    hwt_info("%lu MiB", (unsigned long)(info.LogBlockNbr / 2048u));
+    spk_info("%lu MiB", (unsigned long)(info.LogBlockNbr / 2048u));
+    s_sd_card_blocks = info.LogBlockNbr;
     const uint32_t block = info.LogBlockNbr - SD_BLOCKS; /* the last 4 KiB, put back afterwards */
 
     static uint8_t saved[SD_BLOCKS * 512u] __attribute__((aligned(32)));
     static uint8_t data[SD_BLOCKS * 512u] __attribute__((aligned(32)));
     static uint8_t back[SD_BLOCKS * 512u] __attribute__((aligned(32)));
-    if (!hwt_check(sd_read(saved, block, SD_BLOCKS), "save the last 4 KiB")) return;
+    if (!spk_check(sd_read(saved, block, SD_BLOCKS), "save the last 4 KiB")) return;
     for (uint32_t i = 0; i < sizeof(data); i += 4u) {
-        const uint32_t v = hwt_pattern(i);
+        const uint32_t v = spk_pattern(i);
         memcpy(&data[i], &v, 4u);
     }
     /* SDMMC clock = PLL2R (200 MHz) / (2 x div). 50 MHz (High Speed) is the most
      * without 1.8 V signalling, which this board does not have. */
-    static const struct {
-        uint32_t khz, div;
-    } steps[] = {{5000u, 20u}, {12500u, 8u}, {25000u, 4u}, {50000u, 2u}};
-    bool ok = true;
-    for (unsigned s = 0; ok && s < sizeof(steps) / sizeof(steps[0]); ++s) {
-        const uint32_t khz = steps[s].khz;
-        hwt_doing(HWT_MHZ_FMT ": reading 1 MiB, writing 4 KiB", HWT_MHZ(khz));
-        hwt_sweep_step(khz, false);
-        if (khz > 25000u && HAL_SD_ConfigSpeedBusOperation(&hsd1, SDMMC_SPEED_MODE_HIGH) != HAL_OK) {
-            hwt_warn("this card has no High Speed mode; the bus stays at 25 MHz");
-            break;
-        }
-        /* Flow control: an interrupt may hold up this polled transfer. */
-        MODIFY_REG(SDMMC1->CLKCR, SDMMC_CLKCR_CLKDIV, steps[s].div | SDMMC_CLKCR_HWFC_EN);
-        const uint32_t t0 = HAL_GetTick();
-        for (uint32_t i = 0; ok && i < 256u; ++i) {
-            ok = sd_read(back, i * SD_BLOCKS, SD_BLOCKS);
-            hwt_alive();
-        }
-        const uint32_t ms = HAL_GetTick() - t0;
-        for (uint32_t i = 0; i < sizeof(data); ++i) data[i] = (uint8_t)~data[i]; /* another pattern each time */
-        ok = ok && sd_write(data, block, SD_BLOCKS) && sd_read(back, block, SD_BLOCKS) &&
-            memcmp(data, back, sizeof(data)) == 0;
-        hwt_check(ok, HWT_MHZ_FMT ": read 1 MiB at %lu kB/s, write and verify 4 KiB (HAL error 0x%08lX)", HWT_MHZ(khz),
-                  (unsigned long)(1048576u / (ms + 1u)), (unsigned long)hsd1.ErrorCode);
-        if (ok) hwt_sweep_passed(khz);
-    }
-    hwt_sweep_step(0u, false);
-    if (!ok) MODIFY_REG(SDMMC1->CLKCR, SDMMC_CLKCR_CLKDIV, steps[0].div);
-    hwt_doing("putting the original data back");
+    sd_sweep_t ctx = {.data = data, .back = back, .block = block, .failed = false};
+    const spk_sweep_t sweep = {.what = "SD bus", .rates = s_sd_khz, .count = SD_STEPS, .max_rate = SD_MAX_KHZ,
+                               .must_pass = SD_STEPS, .khz = true, .step = sd_step, .ctx = &ctx};
+    (void)spk_sweep(&sweep);
+    if (ctx.failed) MODIFY_REG(SDMMC1->CLKCR, SDMMC_CLKCR_CLKDIV, s_sd_div[0]);
+    spk_doing("putting the original data back");
     const bool restored = sd_write(saved, block, SD_BLOCKS) && sd_read(back, block, SD_BLOCKS);
-    hwt_check(restored && memcmp(saved, back, sizeof(saved)) == 0, "put the original data back");
+    spk_check(restored && memcmp(saved, back, sizeof(saved)) == 0, "put the original data back");
 }
 
 /* ------------------------------------------------------------------ CAN */
@@ -102,6 +136,7 @@ static const struct {
     uint32_t kbit, prescaler, seg1, seg2;
 } s_can_steps[] = {{500u, 2u, 19u, 5u}, {1000u, 1u, 19u, 5u}, {2500u, 1u, 7u, 2u}, {5000u, 1u, 3u, 1u}};
 #define CAN_STEPS (sizeof(s_can_steps) / sizeof(s_can_steps[0]))
+#define CAN_MAX_KBIT 5000u /* TCAN332G */
 
 static bool can_start(uint32_t mode, unsigned step)
 {
@@ -143,7 +178,7 @@ static bool can_send(uint8_t data[64], bool fast)
 static bool can_on_bus(uint8_t tx[64], unsigned step, bool fast, bool *acked)
 {
     const unsigned long kbit = fast ? s_can_steps[step].kbit : 1000u;
-    hwt_doing("%lu kbit/s: 64-byte frame on the bus", kbit);
+    spk_doing("%lu kbit/s: 64-byte frame on the bus", kbit);
     FDCAN_ProtocolStatusTypeDef ps = {0};
     bool ok = can_start(FDCAN_MODE_NORMAL, step);
     HAL_Delay(2u);
@@ -162,9 +197,29 @@ static bool can_on_bus(uint8_t tx[64], unsigned step, bool fast, bool *acked)
                     codes[i] == FDCAN_PROTOCOL_ERROR_NO_CHANGE);
     }
     ok = ok && (*acked || no_ack);
-    return hwt_check(ok, "%s at %lu kbit/s on the bus: %s (error codes %lu, %lu)", fast ? "data phase" : "whole frame", kbit,
+    return spk_check(ok, "%s at %lu kbit/s on the bus: %s (error codes %lu, %lu)", fast ? "data phase" : "whole frame", kbit,
                      !ok ? "corrupted" : *acked ? "acknowledged by another node" : "correct, nobody there to acknowledge",
                      (unsigned long)ps.LastErrorCode, (unsigned long)ps.DataLastErrorCode);
+}
+
+typedef struct {
+    uint8_t *tx;
+} can_frame_t;
+
+static spk_step_t can_fast_step(void *arg, unsigned s)
+{
+    bool acked = false;
+    return can_on_bus(((can_frame_t *)arg)->tx, s, true, &acked) ? SPK_STEP_PASS : SPK_STEP_FAIL;
+}
+
+static void can_tx(bool high)
+{
+    HAL_GPIO_WritePin(FDCAN1_TX_GPIO_Port, FDCAN1_TX_Pin, high ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+static bool can_rx(void)
+{
+    return HAL_GPIO_ReadPin(FDCAN1_RX_GPIO_Port, FDCAN1_RX_Pin) == GPIO_PIN_SET;
 }
 
 void test_can_run(void)
@@ -181,41 +236,39 @@ void test_can_run(void)
     g.Mode = GPIO_MODE_INPUT;
     HAL_GPIO_Init(FDCAN1_RX_GPIO_Port, &g);
     HAL_Delay(1u);
-    unsigned recessive = 0, dominant = 0;
-    for (unsigned i = 0; i < 20u; ++i) {
-        hwt_delay_us(100u);
-        recessive += HAL_GPIO_ReadPin(FDCAN1_RX_GPIO_Port, FDCAN1_RX_Pin) == GPIO_PIN_SET;
-        HAL_GPIO_WritePin(FDCAN1_TX_GPIO_Port, FDCAN1_TX_Pin, GPIO_PIN_RESET);
-        hwt_delay_us(5u);
-        dominant += HAL_GPIO_ReadPin(FDCAN1_RX_GPIO_Port, FDCAN1_RX_Pin) == GPIO_PIN_RESET;
-        HAL_GPIO_WritePin(FDCAN1_TX_GPIO_Port, FDCAN1_TX_Pin, GPIO_PIN_SET);
-    }
-    hwt_check(recessive == 20u, "bus idles recessive (%u/20; stuck low = shorted bus or no transceiver power)", recessive);
-    hwt_check(dominant == 20u, "transceiver U10 echoes dominant bits (%u/20)", dominant);
+    static const spk_echo_t echo = {.drive = can_tx, .sense = can_rx, .pulses = 20u, .low_us = 5u, .gap_us = 100u};
+    const spk_echo_result_t e = spk_echo(&echo);
+    const unsigned recessive = e.recessive_ok, dominant = e.dominant_ok;
+    spk_check(recessive == 20u, "bus idles recessive (%u/20; stuck low = shorted bus or no transceiver power)", recessive);
+    spk_check(dominant == 20u, "transceiver U10 echoes dominant bits (%u/20)", dominant);
 
-    if (!hwt_clock_ok()) {
-        hwt_check(false, "needs the 25 MHz oscillator (FDCAN clock)");
+    if (!h7_clock_ok()) {
+        spk_check(false, "needs the 25 MHz oscillator (FDCAN clock)");
         return;
     }
     uint8_t tx[64], rx[64] = {0};
     for (unsigned i = 0; i < 64u; ++i) tx[i] = (uint8_t)(i * 37u + 5u);
     MX_FDCAN1_Init();
-    bool ok = hwt_mx_ok() && can_start(FDCAN_MODE_INTERNAL_LOOPBACK, CAN_STEPS - 1u) && can_send(tx, true);
+    bool ok = h7_mx_ok() && can_start(FDCAN_MODE_INTERNAL_LOOPBACK, CAN_STEPS - 1u) && can_send(tx, true);
     const uint32_t t0 = HAL_GetTick();
     while (ok && HAL_FDCAN_GetRxFifoFillLevel(&hfdcan1, FDCAN_RX_FIFO0) == 0u)
         if (HAL_GetTick() - t0 > 50u) ok = false;
     FDCAN_RxHeaderTypeDef h;
     ok = ok && HAL_FDCAN_GetRxMessage(&hfdcan1, FDCAN_RX_FIFO0, &h, rx) == HAL_OK && memcmp(tx, rx, sizeof(tx)) == 0;
-    hwt_check(ok, "controller loopback, 64-byte CAN FD frame at 5 Mbit/s");
+    spk_check(ok, "controller loopback, 64-byte CAN FD frame at 5 Mbit/s");
 
     /* On the real bus. Alone, the only possible error is a missing acknowledge;
      * anything else means our own bits did not come back. */
     bool acked = false;
     if (can_on_bus(tx, 1u, false, &acked) && acked) {
-        hwt_warn("other nodes are on the bus: the faster data rates are not tried, they would disturb them");
+        spk_warn("other nodes are on the bus: the faster data rates are not tried, they would disturb them");
     } else {
-        for (unsigned s = 0; s < CAN_STEPS && can_on_bus(tx, s, true, &acked); ++s) {
-        }
+        uint32_t kbit[CAN_STEPS];
+        for (unsigned s = 0; s < CAN_STEPS; ++s) kbit[s] = s_can_steps[s].kbit;
+        can_frame_t frame = {.tx = tx};
+        const spk_sweep_t sweep = {.what = "CAN data phase", .rates = kbit, .count = CAN_STEPS, .max_rate = CAN_MAX_KBIT,
+                                   .must_pass = CAN_STEPS, .khz = false, .step = can_fast_step, .ctx = &frame};
+        (void)spk_sweep(&sweep);
     }
     (void)HAL_FDCAN_Stop(&hfdcan1);
     (void)HAL_FDCAN_DeInit(&hfdcan1);
@@ -223,113 +276,87 @@ void test_can_run(void)
 
 /* ------------------------------------------------------------------ P3 header */
 
-typedef struct {
-    GPIO_TypeDef *port;
-    uint8_t bit, position;
-    char letter;
-} header_pin_t;
-
-static const header_pin_t s_header[] = {
-    {GPIOE, 13, 1, 'E'},  {GPIOE, 15, 2, 'E'},  {GPIOE, 12, 3, 'E'},  {GPIOH, 8, 4, 'H'},   {GPIOB, 10, 5, 'B'},
-    {GPIOH, 11, 6, 'H'},  {GPIOE, 14, 9, 'E'},  {GPIOD, 10, 10, 'D'}, {GPIOD, 9, 11, 'D'},  {GPIOD, 11, 12, 'D'},
-    {GPIOD, 12, 13, 'D'}, {GPIOG, 3, 14, 'G'},  {GPIOD, 14, 17, 'D'}, {GPIOG, 8, 18, 'G'},  {GPIOG, 7, 19, 'G'},
-    {GPIOG, 4, 20, 'G'},  {GPIOG, 5, 21, 'G'},  {GPIOG, 6, 22, 'G'},  {GPIOC, 6, 25, 'C'},  {GPIOC, 7, 26, 'C'},
-    {GPIOA, 9, 27, 'A'},  {GPIOH, 15, 28, 'H'}, {GPIOA, 10, 29, 'A'}, {GPIOH, 13, 30, 'H'}, {GPIOA, 8, 33, 'A'},
+/* The 25 pins of P3 that nothing else on the board uses (as in H7-Prototype's
+ * HwTest). Label: header position and pin name. */
+#define HP(port, bit, pos) {(void *)GPIO##port, bit, "P3-" #pos " (P" #port #bit ")"}
+static const spk_pin_t s_header[] = {
+    HP(E, 13, 1),  HP(E, 15, 2),  HP(E, 12, 3),  HP(H, 8, 4),   HP(B, 10, 5),  HP(H, 11, 6),  HP(E, 14, 9),
+    HP(D, 10, 10), HP(D, 9, 11),  HP(D, 11, 12), HP(D, 12, 13), HP(G, 3, 14),  HP(D, 14, 17), HP(G, 8, 18),
+    HP(G, 7, 19),  HP(G, 4, 20),  HP(G, 5, 21),  HP(G, 6, 22),  HP(C, 6, 25),  HP(C, 7, 26),  HP(A, 9, 27),
+    HP(H, 15, 28), HP(A, 10, 29), HP(H, 13, 30), HP(A, 8, 33),
 };
 #define HEADER_PINS (sizeof(s_header) / sizeof(s_header[0]))
 
-static void header_mode(unsigned i, uint32_t mode, uint32_t pull)
+static void header_mode(const spk_pin_t *pin, spk_pin_mode_t mode)
 {
+    GPIO_TypeDef *const port = pin->port;
     GPIO_InitTypeDef g = {0};
-    g.Pin = 1u << s_header[i].bit;
-    g.Mode = mode;
-    g.Pull = pull;
+    g.Pin = 1u << pin->bit;
     g.Speed = GPIO_SPEED_FREQ_LOW;
-    HAL_GPIO_Init(s_header[i].port, &g);
+    switch (mode) {
+    case SPK_PIN_PULL_UP: g.Mode = GPIO_MODE_INPUT; g.Pull = GPIO_PULLUP; break;
+    case SPK_PIN_PULL_DOWN: g.Mode = GPIO_MODE_INPUT; g.Pull = GPIO_PULLDOWN; break;
+    case SPK_PIN_OPEN_DRAIN_LOW:
+        port->BSRR = 1u << (pin->bit + 16u);
+        g.Mode = GPIO_MODE_OUTPUT_OD;
+        g.Pull = GPIO_PULLUP;
+        break;
+    default: g.Mode = GPIO_MODE_ANALOG; g.Pull = GPIO_NOPULL; break;
+    }
+    HAL_GPIO_Init(port, &g);
 }
 
-static bool header_high(unsigned i)
+static bool header_high(const spk_pin_t *pin)
 {
-    return (s_header[i].port->IDR & (1u << s_header[i].bit)) != 0u;
+    return (((GPIO_TypeDef *)pin->port)->IDR & (1u << pin->bit)) != 0u;
 }
 
 void test_header_run(void)
 {
-    hwt_info("nothing may be plugged into P3; pins are only pulled weakly or driven low");
-    unsigned stuck = 0, shorts = 0;
-    hwt_doing("pulling every pin up, then down");
-    for (unsigned pass = 0; pass < 2u; ++pass) {
-        const bool up = pass == 0u;
-        for (unsigned i = 0; i < HEADER_PINS; ++i) header_mode(i, GPIO_MODE_INPUT, up ? GPIO_PULLUP : GPIO_PULLDOWN);
-        HAL_Delay(2u);
-        for (unsigned i = 0; i < HEADER_PINS; ++i) {
-            if (header_high(i) == up) continue;
-            stuck++;
-            hwt_check(false, "P3-%u (P%c%u) stays %s: shorted to %s?", s_header[i].position, s_header[i].letter,
-                      s_header[i].bit, up ? "low" : "high", up ? "GND" : "3V3");
-        }
-    }
-    hwt_doing("driving each pin low and watching the others");
-    for (unsigned i = 0; i < HEADER_PINS; ++i) header_mode(i, GPIO_MODE_INPUT, GPIO_PULLUP);
-    for (unsigned i = 0; i < HEADER_PINS; ++i) {
-        s_header[i].port->BSRR = 1u << (s_header[i].bit + 16u);
-        header_mode(i, GPIO_MODE_OUTPUT_OD, GPIO_PULLUP);
-        HAL_Delay(1u);
-        for (unsigned k = i + 1u; k < HEADER_PINS; ++k) {
-            if (header_high(k)) continue;
-            header_mode(i, GPIO_MODE_INPUT, GPIO_PULLUP);
-            HAL_Delay(1u);
-            const bool follows = header_high(k); /* not simply stuck low */
-            header_mode(i, GPIO_MODE_OUTPUT_OD, GPIO_PULLUP);
-            HAL_Delay(1u);
-            if (!follows) continue;
-            shorts++;
-            hwt_check(false, "P3-%u (P%c%u) and P3-%u (P%c%u) are shorted together", s_header[i].position,
-                      s_header[i].letter, s_header[i].bit, s_header[k].position, s_header[k].letter, s_header[k].bit);
-        }
-        header_mode(i, GPIO_MODE_INPUT, GPIO_PULLUP);
-    }
-    for (unsigned i = 0; i < HEADER_PINS; ++i) header_mode(i, GPIO_MODE_ANALOG, GPIO_NOPULL);
-    hwt_check(stuck == 0u && shorts == 0u, "%u GPIOs: %u stuck, %u shorted pairs", (unsigned)HEADER_PINS, stuck, shorts);
-    hwt_info("an open solder joint cannot be seen this way; probe a pin with a meter if in doubt");
+    static const spk_pin_ops_t ops = {.mode = header_mode, .high = header_high};
+    spk_info("nothing may be plugged into P3; pins are only pulled weakly or driven low");
+    (void)spk_pins_shorts(&ops, s_header, HEADER_PINS);
+    spk_info("an open solder joint cannot be seen this way; probe a pin with a meter if in doubt");
 }
 
 /* ------------------------------------------------------------------ UART4 */
 
+/* The last one is the most the UART can do: its 130 MHz clock / 8. */
+static const uint32_t s_bauds[] = {115200u, 460800u, 921600u, 2000000u, 4000000u, 8000000u, 12500000u, 16250000u};
+#define UART_MAX_BAUD 16250000u
+
+static bool uart_setup(uint32_t baud)
+{
+    huart4.Init.BaudRate = baud;
+    huart4.Init.OverSampling = baud > 2000000u ? UART_OVERSAMPLING_8 : UART_OVERSAMPLING_16;
+    return HAL_UART_Init(&huart4) == HAL_OK && HAL_UARTEx_EnableFifoMode(&huart4) == HAL_OK;
+}
+
+static void uart_flush(void)
+{
+    uint8_t flush;
+    while (HAL_UART_Receive(&huart4, &flush, 1u, 2u) == HAL_OK) {
+    }
+}
+
+static void uart_transfer8(const uint8_t out[8], uint8_t in[8])
+{
+    (void)HAL_UART_Transmit(&huart4, out, 8u, 10u);
+    (void)HAL_UART_Receive(&huart4, in, 8u, 10u);
+}
+
 void test_uart_run(void)
 {
-    hwt_info("put a jumper across J10 pins 1 and 2 (UART4 RX and TX)");
+    spk_info("put a jumper across J10 pins 1 and 2 (UART4 RX and TX)");
     MX_UART4_Init();
-    if (!hwt_check(hwt_mx_ok(), "UART4 initialises")) return;
+    if (!spk_check(h7_mx_ok(), "UART4 initialises")) return;
     GPIO_InitTypeDef pins = {.Pin = UART4_TX_Pin, .Mode = GPIO_MODE_AF_PP, .Speed = GPIO_SPEED_FREQ_VERY_HIGH,
                              .Alternate = GPIO_AF8_UART4};
     HAL_GPIO_Init(UART4_TX_GPIO_Port, &pins);
-    /* The last one is the most the UART can do: its 130 MHz clock / 8. */
-    static const uint32_t bauds[] = {115200u, 460800u, 921600u, 2000000u, 4000000u, 8000000u, 12500000u, 16250000u};
-    bool ok = true;
-    for (unsigned s = 0; ok && s < sizeof(bauds) / sizeof(bauds[0]); ++s) {
-        huart4.Init.BaudRate = bauds[s];
-        huart4.Init.OverSampling = bauds[s] > 2000000u ? UART_OVERSAMPLING_8 : UART_OVERSAMPLING_16;
-        hwt_doing("%lu baud: sending 256 bytes", (unsigned long)bauds[s]);
-        ok = HAL_UART_Init(&huart4) == HAL_OK && HAL_UARTEx_EnableFifoMode(&huart4) == HAL_OK;
-        uint8_t flush;
-        while (ok && HAL_UART_Receive(&huart4, &flush, 1u, 2u) == HAL_OK) {
-        }
-        /* Eight at a time: back to back on the wire, and they fit the FIFO. */
-        unsigned good = 0;
-        for (unsigned i = 0; ok && i < 256u; i += 8u) {
-            uint8_t out[8], in[8];
-            for (unsigned k = 0; k < 8u; ++k) {
-                out[k] = (uint8_t)((i + k) * 167u + 13u);
-                in[k] = (uint8_t)~out[k];
-            }
-            (void)HAL_UART_Transmit(&huart4, out, 8u, 10u);
-            (void)HAL_UART_Receive(&huart4, in, 8u, 10u);
-            for (unsigned k = 0; k < 8u; ++k) good += in[k] == out[k];
-        }
-        ok = hwt_check(good == 256u, "%u of 256 bytes came back at %lu baud%s", good, (unsigned long)bauds[s],
-                       good == 0u && s == 0u ? " (is the jumper fitted?)" : "");
-    }
+    static const spk_uart_loop_t loop = {.name = "UART4", .bauds = s_bauds, .count = sizeof(s_bauds) / sizeof(s_bauds[0]),
+                                         .max_baud = UART_MAX_BAUD, .setup = uart_setup, .flush = uart_flush,
+                                         .transfer8 = uart_transfer8};
+    (void)spk_uart_loop(&loop);
     (void)HAL_UART_DeInit(&huart4);
 }
 
@@ -428,40 +455,40 @@ static void usb_check_lines(void)
     usb_lines(GPIO_PULLUP, &dm_up, &dp_up);
     usb_lines(GPIO_PULLDOWN, &dm_down, &dp_down);
     HAL_GPIO_DeInit(GPIOA, GPIO_PIN_11 | GPIO_PIN_12); /* analog: the USB PHY's */
-    hwt_info("before USB starts, pulled up: D- %u, D+ %u; pulled down: D- %u, D+ %u", dm_up, dp_up, dm_down, dp_down);
-    if (dm_down || dp_down) hwt_info("something holds %s high", dm_down && dp_down ? "D- and D+" : dm_down ? "D-" : "D+");
-    if (dm_up && dp_up) hwt_info("no computer felt on D- or D+: cable, port, or the connection up to J12");
-    else if (dm_up != dp_up) hwt_info("only one line reaches something: suspect %s open", dm_up ? "D- (PA11)" : "D+ (PA12)");
-    else hwt_info("both held low, as by a computer (or a short to GND)");
+    spk_info("before USB starts, pulled up: D- %u, D+ %u; pulled down: D- %u, D+ %u", dm_up, dp_up, dm_down, dp_down);
+    if (dm_down || dp_down) spk_info("something holds %s high", dm_down && dp_down ? "D- and D+" : dm_down ? "D-" : "D+");
+    if (dm_up && dp_up) spk_info("no computer felt on D- or D+: cable, port, or the connection up to J12");
+    else if (dm_up != dp_up) spk_info("only one line reaches something: suspect %s open", dm_up ? "D- (PA11)" : "D+ (PA12)");
+    else spk_info("both held low, as by a computer (or a short to GND)");
 }
 
 void test_usb_run(void)
 {
-    if (!hwt_clock_ok()) {
-        hwt_check(false, "needs the 25 MHz oscillator (USB clock)");
+    if (!h7_clock_ok()) {
+        spk_check(false, "needs the 25 MHz oscillator (USB clock)");
         return;
     }
-    hwt_info("connect J12 to a computer with a data cable");
+    spk_info("connect J12 to a computer with a data cable");
     usb_check_lines();
     MX_USB_OTG_HS_PCD_Init();
-    if (!hwt_check(hwt_mx_ok() && HAL_PCD_Start(&hpcd_USB_OTG_HS) == HAL_OK, "USB controller starts")) return;
-    hwt_doing("waiting up to 20 s for the computer");
+    if (!spk_check(h7_mx_ok() && HAL_PCD_Start(&hpcd_USB_OTG_HS) == HAL_OK, "USB controller starts")) return;
+    spk_doing("waiting up to 20 s for the computer");
     const uint32_t t0 = HAL_GetTick();
     while (!s_usb_configured && HAL_GetTick() - t0 < 20000u) {
         if (s_usb_described && HAL_GetTick() - t0 > 5000u) break; /* some hosts never configure an unknown device */
-        hwt_alive();
+        spk_alive();
     }
-    hwt_info("controller: GOTGCTL 0x%08lX, GCCFG 0x%08lX, DCTL 0x%08lX, DSTS 0x%08lX, PWR_CR3 0x%08lX",
+    spk_info("controller: GOTGCTL 0x%08lX, GCCFG 0x%08lX, DCTL 0x%08lX, DSTS 0x%08lX, PWR_CR3 0x%08lX",
              (unsigned long)USB_OTG_HS->GOTGCTL, (unsigned long)USB_OTG_HS->GCCFG,
              (unsigned long)((USB_OTG_DeviceTypeDef *)(USB_OTG_HS_PERIPH_BASE + USB_OTG_DEVICE_BASE))->DCTL,
              (unsigned long)((USB_OTG_DeviceTypeDef *)(USB_OTG_HS_PERIPH_BASE + USB_OTG_DEVICE_BASE))->DSTS,
              (unsigned long)PWR->CR3);
-    hwt_check(s_usb_resets != 0u, "host seen (%lu bus resets; none = no cable, charge-only cable or D+/D- open)",
+    spk_check(s_usb_resets != 0u, "host seen (%lu bus resets; none = no cable, charge-only cable or D+/D- open)",
               (unsigned long)s_usb_resets);
-    hwt_check(s_usb_setups != 0u, "requests received (%lu)", (unsigned long)s_usb_setups);
-    hwt_check(s_usb_address != 0u && s_usb_described, "enumerated at address %lu%s", (unsigned long)s_usb_address,
+    spk_check(s_usb_setups != 0u, "requests received (%lu)", (unsigned long)s_usb_setups);
+    spk_check(s_usb_address != 0u && s_usb_described, "enumerated at address %lu%s", (unsigned long)s_usb_address,
               s_usb_configured ? ", configured" : "");
-    hwt_info("the host lists it as 'H7 hardware test' (1209:0001). Flip the plug and press r to test the other side");
+    spk_info("the host lists it as 'H7 hardware test' (1209:0001). Flip the plug and press r to test the other side");
     (void)HAL_PCD_Stop(&hpcd_USB_OTG_HS);
     (void)HAL_PCD_DeInit(&hpcd_USB_OTG_HS);
 }

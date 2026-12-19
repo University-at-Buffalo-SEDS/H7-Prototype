@@ -1,15 +1,29 @@
-/* Hardware test firmware: internal flash sector 0 only (it replaces the
- * bootloader until ./build.py flash puts it back), so metadata, settings and
- * the provisioning record in the other sectors survive. Data and stack in AXI
- * SRAM; the top 8 KiB of DTCM carry the report to an ST-Link (swd_link.h);
+/* Hardware test firmware: the first two internal flash sectors (128 KiB each),
+ * enough for every test and benchmark. It erases the bootloader (sector 0) and
+ * LaunchCore metadata copy 0 (sector 1, 0x08020000, H7-Prototype
+ * Bootloader/board_config.h); metadata copy 1, persist (0x08060000) and the
+ * provisioning record (0x080C0000) stay. The board needs a FULL
+ * `./build.py flash` afterwards (not --stage bootloader/app). Data and stack in AXI
+ * SRAM; the top 8 KiB of DTCM carry the report to an ST-Link (SparkCore swd_link.h, board.json swd_link_base);
  * ITCM, the rest of DTCM and SRAM1-4 stay free for the h7 test and DMA buffers. */
 ENTRY(Reset_Handler)
 MEMORY
 {
-  FLASH (rx)  : ORIGIN = 0x08000000, LENGTH = 128K
+  FLASH (rx)  : ORIGIN = 0x08000000, LENGTH = 256K /* 2 sectors; keep whole sectors */
   RAM   (rwx) : ORIGIN = 0x24000000, LENGTH = 320K
 }
 _estack = ORIGIN(RAM) + LENGTH(RAM);
+__spk_flash_start = ORIGIN(FLASH);
+__spk_flash_end = ORIGIN(FLASH) + LENGTH(FLASH);
+/* Scratch the tests and benchmarks write: the HyperFlash test sector (flash
+ * test, memory benchmark exec kernel). Same values as test_memory.c
+ * (FLASH_MAP + FLASH_TEST_OFFSET, FLASH_SECTOR); it must lie past firmware
+ * slot B (BOARD_SLOT_B_BASE + BOARD_SLOT_B_SIZE in H7-Prototype's
+ * board_config.h) and inside the 64 MiB chip. tests/test_ports.py checks both. */
+__spk_hyperflash_slot_b_end = 0x92040000;
+__spk_hyperflash_end = 0x94000000;
+__spk_scratch_start = 0x93000000;
+__spk_scratch_end = 0x93000000 + 0x40000;
 _Min_Heap_Size = 0x1000;
 _Min_Stack_Size = 0x4000;
 SECTIONS
@@ -30,3 +44,9 @@ SECTIONS
   ._stack (NOLOAD) : { . = . + _Min_Stack_Size; . = ALIGN(8); } >RAM
   .ARM.attributes 0 : { *(.ARM.attributes) }
 }
+__spk_image_end = LOADADDR(.data) + SIZEOF(.data);
+ASSERT(LENGTH(FLASH) % 0x20000 == 0, "the test image must be a whole number of 128 KiB sectors")
+ASSERT(__spk_flash_end <= 0x08100000, "the test image is larger than the internal flash")
+ASSERT(__spk_image_end <= __spk_flash_end, "the test image does not fit its flash region")
+ASSERT(__spk_scratch_start >= __spk_hyperflash_slot_b_end, "the test sector overlaps a firmware slot")
+ASSERT(__spk_scratch_end <= __spk_hyperflash_end, "the test sector is past the end of the HyperFlash")

@@ -5,6 +5,14 @@ main firmware goes on. It is bare metal: no bootloader, RTOS, SEDSnet or
 `h7-ui`. It uses the same CubeMX peripheral set-up as the application and the
 same HyperBus drivers as the bootloader.
 
+It is built on [SEDS SparkCore](https://github.com/University-at-Buffalo-SEDS/SEDSSparkCore),
+the SEDS hardware test and benchmark framework, pinned in
+`cmake/sparkcore_fetch.cmake` (v0.1.0). SparkCore brings the runner, the
+result protocol, the benchmarks, the live view and saved runs; `HwTest/` holds
+what is about this board: `board.json` (the tests, benchmarks and bus limits),
+the test functions in `HwTest/src/` and the port (`port.c`, `bench_port.c`).
+`--sparkcore DIR` builds against a local SparkCore checkout.
+
 ```sh
 ./build.py hwtest -h                  # lists every test
 ./build.py hwtest --h7 --run          # one part
@@ -12,6 +20,8 @@ same HyperBus drivers as the bootloader.
 ./build.py hwtest --all --run         # everything that needs no wiring
 ./build.py hwtest --all-sdmmc --run   # the same without the SD card test
 ./build.py hwtest --full --run        # every test, with the wiring below in place
+./build.py hwtest --all --all-bench --run    # and every benchmark after a pass
+./build.py hwtest --all --bench cpu memory --run
 ```
 
 Without `--run` it only builds `build/HwTest/H7-HwTest.bin`.
@@ -30,30 +40,27 @@ Without `--run` it only builds `build/HwTest/H7-HwTest.bin`.
   An ST-Link V2 is enough: the report comes over SWD too, through
   OpenOCD. No other program may use the ST-Link meanwhile.
 - Without OpenOCD, wire a serial port to USART2 on P5/P6 and add `--link uart`.
-- `--run` programs internal flash sector 0, so it **replaces the bootloader**.
-  Metadata, settings, the provisioning record and both HyperFlash slots stay.
-  When you are done: `./build.py flash` (or `--stage bootloader` if the
-  application is already in HyperFlash).
+- `--run` programs the first two internal flash sectors (256 KiB), so it
+  **replaces the bootloader and LaunchCore metadata copy 0** (0x08020000).
+  Metadata copy 1, settings (persist), the provisioning record and both
+  HyperFlash slots stay. When you are done: a **full** `./build.py flash` (not
+  `--stage bootloader` or `--stage app`).
 
 ## Reading the result
 
 The report is plain text, sent over SWD and at 115200 8N1 on USART2 at the same
-time. `--run` resets the board and opens a live view in the terminal:
+time (SparkCore `docs/protocol.md`). `--run` resets the board and opens
+SparkCore's live view in the terminal (SparkCore `docs/host-tools.md`): the
+tests and benchmarks on the left, every step of the chosen one on the right,
+and the board's raw output below. Tab moves between the panes, Up/Down and the
+mouse wheel scroll, `f` follows the running test, `r` runs again, `q` closes.
 
-- top: progress, what runs now, and at the end the overall result
-- left: the tests that are done (result, time, fastest clock that passed), the
-  one running now, and the ones to come
-- right: every step of the running test with its result. `·` is work that was
-  done, `✓` a check that passed, `✗` one that failed, `▲` the limit found above
-  the firmware's clock
-  Under the test's name: how many memory words read back right and wrong so far
-- bottom: live ADC voltages once the tests are over
+Every run is saved as text and JSON in `build/HwTest/runs/`. Open one again or
+compare two with SparkCore's tool (`build/HwTest/_deps/sedssparkcore-src/tools/sparkcore.py
+view|compare`); `sparkcore.py sim --board HwTest` shows the view without a board.
 
-Up/Down picks another test, `b` and Space (or PgUp/PgDn) scroll, `f` goes back to
-the running one. `l` shows the raw text: there Up/Down or the mouse wheel scroll,
-`g` and `G` go to the start and the end, and `l` goes back. `r` runs again after the end, `q` closes it. Closing
-prints a summary and saves the raw text in `build/HwTest/hwtest.log`.
-`python3 tests/hwtest_sim.py` (or with `--fail`) shows the view without a board.
+Benchmarks (`--bench NAME...`, `--all-bench`) run only when every chosen test
+passed (SparkCore `docs/benchmarks.md`).
 
 The exit code is 0 (pass), 1 (fail or no answer) or 3 (incomplete). With
 `--no-tui`, or when the output is not a terminal, `--run` prints the plain text
@@ -202,7 +209,8 @@ inserted.
 
 ## Adding a test
 
-Add its name to `H7_HWTEST_NAMES` in `HwTest/CMakeLists.txt`, to `TESTS` in
-`tools/hwtest.py` and to `s_tests[]` in `HwTest/Src/main.c`, in the same place
-in all three, and a row to the table above. `tests/test_hwtest.py` checks that
-they agree.
+Add it to `tests` in `HwTest/board.json` (name, what, help, timeout, needs),
+write `void test_<name>_run(void)` in `HwTest/src/`, and add a row to the table
+above. `./build.py hwtest` gets its option from `board.json`;
+`tests/test_hwtest.py` checks that every test has its function. Porting rules:
+SparkCore `docs/porting.md`.
