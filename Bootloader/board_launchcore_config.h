@@ -30,6 +30,9 @@
  * the same numbers. FROZEN: the first stage is never updated. */
 #define LAUNCHCORE_BOOTLOADER_COPIES 1
 #define LAUNCHCORE_FIRST_STAGE_HANDOFF 0x20000080u
+/* A flash word torn by a power loss reads as a bus fault on the STM32H7
+ * (LaunchCore 4 requires saying so with two copies; launchcore/read_guard.h). */
+#define LAUNCHCORE_FLASH_TORN_BUS_FAULT 1
 #define LAUNCHCORE_BOOTLOADER_RAM_BASE 0x24000000u
 
 /* Thermal protection in the bootloader (LaunchCore 3.3, docs/thermal.md there):

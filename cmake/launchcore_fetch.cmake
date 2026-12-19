@@ -7,7 +7,7 @@ endif()
 FetchContent_Declare(
     sedslaunchcore
     GIT_REPOSITORY https://github.com/University-at-Buffalo-SEDS/SEDSLaunchCore.git
-    GIT_TAG 25c571639edf8e2db5d918ff8e57a65c430ed6d8   # v3.5.0 release: thermal protection, no pauses while recovery runs
+    GIT_TAG 69fe9be82cec8ddd6e66264106b77365d0d78ae1   # v4.0.0 release: two bootloader copies on every chip family
     GIT_SHALLOW FALSE)
 FetchContent_GetProperties(sedslaunchcore)
 if(NOT sedslaunchcore_POPULATED)
