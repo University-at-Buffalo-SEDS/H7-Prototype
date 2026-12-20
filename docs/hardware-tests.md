@@ -7,7 +7,7 @@ same HyperBus drivers as the bootloader.
 
 It is built on [SEDS SparkCore](https://github.com/University-at-Buffalo-SEDS/SEDSSparkCore),
 the SEDS hardware test and benchmark framework, pinned in
-`cmake/sparkcore_fetch.cmake` (v0.1.0). SparkCore brings the runner, the
+`cmake/sparkcore_fetch.cmake` (v0.1.1). SparkCore brings the runner, the
 result protocol, the benchmarks, the live view and saved runs; `HwTest/` holds
 what is about this board: `board.json` (the tests, benchmarks and bus limits),
 the test functions in `HwTest/src/` and the port (`port.c`, `bench_port.c`).

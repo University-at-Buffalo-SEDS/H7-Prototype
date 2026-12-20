@@ -9,7 +9,7 @@ endif()
 FetchContent_Declare(
     sedssparkcore
     GIT_REPOSITORY https://github.com/University-at-Buffalo-SEDS/SEDSSparkCore.git
-    GIT_TAG 00c78e5e4c2aac4de0b359b570ff217d00fea274   # v0.1.0 release
+    GIT_TAG 47c4bdc6fc7617e7de4d71796ce9d29a7097135d   # v0.1.1 release
     GIT_SHALLOW FALSE)
 FetchContent_GetProperties(sedssparkcore)
 if(NOT sedssparkcore_POPULATED)
