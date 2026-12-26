@@ -77,12 +77,16 @@ between the two.
 
 ## LaunchCore version
 
-`cmake/launchcore_fetch.cmake` pins LaunchCore to the `v4.0.0` release (`69fe9be`):
+`cmake/launchcore_fetch.cmake` pins LaunchCore to the `v4.1.0` release (`ae6c7b2`):
 
 - Ed25519-signed images, bundles and provisioning records;
 - a provisioning record in internal flash sector 6;
 - LCRP revision 2;
-- CRC-32 on the CRC unit and SHA-256 on the HASH peripheral, in both images.
+- CRC-32 on the CRC unit and SHA-256 on the HASH peripheral, in both images;
+- two bootloader copies behind the frozen first stage;
+- every bootloader storage read guarded against a flash word torn by a power
+  loss (`LAUNCHCORE_FLASH_TORN_BUS_FAULT 1`: the bus fault counts as damaged
+  data, so the other metadata page or slot is used instead of a hard fault).
 
 To build against a checkout instead: `./build.py build --launchcore
 ../SEDSLauchCore`. Each build directory remembers it; `--launchcore pinned` goes back.

@@ -31,7 +31,10 @@
 #define LAUNCHCORE_BOOTLOADER_COPIES 1
 #define LAUNCHCORE_FIRST_STAGE_HANDOFF 0x20000080u
 /* A flash word torn by a power loss reads as a bus fault on the STM32H7
- * (LaunchCore 4 requires saying so with two copies; launchcore/read_guard.h). */
+ * (LaunchCore 4 requires saying so with two copies; launchcore/read_guard.h).
+ * Since 4.1.0 every bootloader storage read runs in that guard (FAULTMASK,
+ * BFHFNMIGN): a bus fault there, internal flash or HyperFlash, zeroes the
+ * read, so the other metadata page or slot is used (docs/flash_ecc.md). */
 #define LAUNCHCORE_FLASH_TORN_BUS_FAULT 1
 #define LAUNCHCORE_BOOTLOADER_RAM_BASE 0x24000000u
 
