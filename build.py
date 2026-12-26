@@ -756,8 +756,15 @@ def hwtest_board(argv: list[str]):
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--sparkcore")
     known, _ = pre.parse_known_args(argv)
+    given = Path(known.sparkcore) if known.sparkcore else None
+    if "-h" in argv or "--help" in argv:  # help without a network: the short list from board.json
+        try:
+            hwtest.find_sparkcore(given, fetch=False, quiet=True)
+        except LookupError:
+            print(hwtest.offline_help())
+            raise SystemExit(0) from None
     try:
-        return hwtest.board(Path(known.sparkcore) if known.sparkcore else None)
+        return hwtest.board(given)
     except LookupError as error:
         raise FriendlyError(str(error)) from None
 

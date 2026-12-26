@@ -34,6 +34,24 @@ def spark_board():
         raise unittest.SkipTest(f"SparkCore not here ({error}); set SPARKCORE_DIR or run ./build.py hwtest") from None
 
 
+def image_end_problems(config: str, ld: str) -> list[str]:
+    """What the docs promise about the 256 KiB test image: metadata copy 0 (0x08020000) is inside it
+    and erased by --run; metadata copy 1, persist and provisioning start at or after its end."""
+    m = re.search(r"FLASH \(rx\)\s*: ORIGIN = (0x[0-9A-Fa-f]+), LENGTH = (\d+)K", ld)
+    end = int(m.group(1), 16) + int(m.group(2)) * 1024
+    macro = lambda name: build.board_macro(config, name)
+    problems = [f"{name} 0x{macro(name):08X} is inside the image (ends 0x{end:08X})"
+                for name in ("BOARD_METADATA1_BASE", "BOARD_PERSIST_BASE", "BOARD_PROVISION_BASE") if macro(name) < end]
+    if macro("BOARD_METADATA0_BASE") != 0x08020000 or macro("BOARD_METADATA0_BASE") >= end:
+        problems.append("metadata copy 0 is not the sector at 0x08020000 the image erases")
+    return problems
+
+
+def rising_to(values, top) -> bool:
+    """Strictly rising, ending exactly at top."""
+    return all(a < b for a, b in zip(values, values[1:])) and values[-1] == top
+
+
 def parse(*argv):
     """The top-level namespace of ./build.py hwtest ...; do_hwtest parses the rest with SparkCore."""
     return build.parse_args(["hwtest", *argv])
@@ -88,7 +106,7 @@ class TestList(unittest.TestCase):
         """tools/hwtest.py is SparkCore's tools/board_hwtest.py.example: no selection, protocol or
         exit-code logic of its own."""
         tool = (REPO_ROOT / "tools" / "hwtest.py").read_text()
-        for name in ("def select", "def needs", "EXIT_CODES", "json.loads"):
+        for name in ("def select", "def needs", "EXIT_CODES", "def run_command"):
             self.assertNotIn(name, tool)
         example = spark_board().sparkcore_dir / "tools" / "board_hwtest.py.example"
         self.assertEqual(tool, example.read_text())
@@ -179,9 +197,18 @@ class FirmwareSources(unittest.TestCase):
         self.assertIn("ORIGIN = 0x08000000, LENGTH = 256K", ld)
         text = (REPO_ROOT / "Bootloader" / "board_config.h").read_text()
         self.assertEqual(build.load_board_layout().bootloader_size, 128 * 1024)
-        for macro in ("BOARD_META_COPY1_ADDR", "BOARD_PERSIST_ADDR", "BOARD_PROVISION_ADDR"):
-            if re.search(rf"#define {macro}\b", text):
-                self.assertGreaterEqual(build.board_macro(text, macro), 0x08040000, macro)
+        self.assertEqual(image_end_problems(text, ld), [])
+
+    def test_image_end_check_catches_a_moved_base(self):
+        """Fail first: the check above finds a region that moved into the image."""
+        ld = (HW / "hwtest.ld").read_text()
+        text = (REPO_ROOT / "Bootloader" / "board_config.h").read_text()
+        for name in ("BOARD_METADATA1_BASE", "BOARD_PERSIST_BASE", "BOARD_PROVISION_BASE"):
+            moved = re.sub(rf"(#define {name}) 0x[0-9A-Fa-f]+u", r"\1 0x08030000u", text)
+            self.assertNotEqual(moved, text, name)
+            self.assertEqual(len(image_end_problems(moved, ld)), 1, name)
+        moved = re.sub(r"(#define BOARD_METADATA0_BASE) 0x[0-9A-Fa-f]+u", r"\1 0x08040000u", text)
+        self.assertEqual(len(image_end_problems(moved, ld)), 1)
 
     def test_image_opts_out_of_bootloader_copies(self):
         self.assertIn("LAUNCHCORE_BOOTLOADER_COPIES=0", (HW / "CMakeLists.txt").read_text())
@@ -196,6 +223,20 @@ class FirmwareSources(unittest.TestCase):
         """VREFBUF damages the chip: the test image never names it."""
         for path in [*(HW / "src").glob("*"), HW / "CMakeLists.txt"]:
             self.assertNotRegex(path.read_text(), r"(?i)vrefbuf\w*\s*(->|_|\()", path.name)
+
+    def test_no_vrefbuf_and_no_option_byte_writes(self):
+        """SparkCore's hard rules over everything HwTest/ compiles, also without SparkCore here
+        (its own check, sparkcore.safety, runs in SparkCoreRules when it is)."""
+        vrefbuf = re.compile(r"VREFBUF|0x58003C00|RCC_APB4ENR_VREFEN", re.IGNORECASE)
+        option = re.compile(r"OPTKEYR|OPTSTART|OPTSTRT|OB_Unlock|OBProgram|OB_Launch|0x08192A3B|0x4C5D6E7F|"
+                            r"OPTSR_PRG|OPTSR2_PRG|BOOT_PRG|WPSN_PRG|PRAR_PRG|SCAR_PRG", re.IGNORECASE)
+        paths = [*(HW / "src").glob("*.[ch]"), HW / "CMakeLists.txt", HW / "hwtest.ld"]
+        self.assertGreater(len(paths), 5)
+        for path in paths:
+            for n, line in enumerate(path.read_text().splitlines(), 1):
+                self.assertNotRegex(line, vrefbuf, f"{path.name}:{n}")
+                self.assertNotRegex(line, option, f"{path.name}:{n}")
+        self.assertIn("FLASH->OPTSR2_CUR", (HW / "src" / "test_h7.c").read_text())  # read, the _CUR register
 
     def test_header_pins_are_unused_by_the_board(self):
         source = (HW / "src" / "test_io.c").read_text()
@@ -226,6 +267,8 @@ class Command(unittest.TestCase):
                 mock.patch.object(build.swd_link, "find_openocd", return_value="/openocd"), \
                 mock.patch.object(build.stlink, "probe_device_id", return_value=(device, "no target\n")), \
                 mock.patch.object(build.subprocess, "run", fake_subprocess_run), \
+                mock.patch.object(build.hwtest, "_head", return_value=""), \
+                redirect_stderr(io.StringIO()), \
                 redirect_stdout(io.StringIO()):
             Path(tmp, "H7-HwTest.bin").write_bytes(b"x")
             result = build.do_hwtest(QUIET, parse(*argv))
@@ -273,9 +316,28 @@ class Command(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             build.parse_args(["build", "--ram"])  # only hwtest takes options the top level does not know
 
+
+
+class ExitCode(unittest.TestCase):
+    """Without SparkCore: the top level hands everything after "hwtest" over untouched."""
+
     def test_exit_code_reaches_the_shell(self):
-        with mock.patch.object(build, "do_hwtest", return_value=3):
-            self.assertEqual(build.main(["hwtest", "--ram"]), 3)
+        with mock.patch.object(build, "do_hwtest", return_value=3) as do_hwtest:
+            self.assertEqual(build.main(["hwtest", "--ram", "--bench", "cpu"]), 3)
+        self.assertEqual(do_hwtest.call_args.args[1].hwtest_argv, ["--ram", "--bench", "cpu"])
+
+
+class HelpWithoutSparkCore(unittest.TestCase):
+    def test_short_list_from_board_json(self):
+        out = io.StringIO()
+        with mock.patch.object(build.hwtest, "find_sparkcore", side_effect=LookupError("none")), \
+                mock.patch.object(build.hwtest, "board", side_effect=AssertionError("would fetch")), \
+                redirect_stdout(out), self.assertRaises(SystemExit) as stop:
+            build.do_hwtest(QUIET, build.parse_args(["hwtest", "-h"]))
+        self.assertEqual(stop.exception.code, 0)
+        for name in NAMES:
+            self.assertIn(f"--{name}", out.getvalue())
+        self.assertIn("is not here yet", out.getvalue())
 
 
 class SparkCoreRules(unittest.TestCase):
@@ -295,6 +357,22 @@ class SparkCoreRules(unittest.TestCase):
     def test_every_bus_has_a_sweep(self):
         self.assertEqual(set(self.bus_max), {"h7", "ram", "flash", "adc", "dac", "sd", "can", "uart"})
 
+    def table(self, text, name):
+        m = re.search(rf"\b{name}\[\]\s*=\s*\{{([^}}]*)\}}", text)
+        self.assertTrue(m, name)
+        return [int(v.strip().rstrip("u"), 0) for v in m.group(1).split(",") if v.strip()]
+
+    def test_sweeps_rise_strictly_to_the_top(self):
+        for test, file, rates in (("adc", "test_analog.c", "s_adc_rates"), ("dac", "test_analog.c", "s_dac_rates"),
+                                  ("sd", "test_io.c", "s_sd_khz"), ("uart", "test_io.c", "s_bauds")):
+            self.assertTrue(rising_to(self.table(self.src[file], rates), self.bus_max[test]), test)
+        io_c = self.src["test_io.c"]
+        kbit = [int(m) for m in re.findall(r"\{(\d+)u, \d+u, \d+u, \d+u\}", io_c.split("s_can_steps[] =")[1].split(";")[0])]
+        self.assertTrue(rising_to(kbit, self.bus_max["can"]), "can")
+        khz = [int(m) for m in re.findall(r"\{(\d+)u, RCC_OSPICLKSOURCE", self.src["test_memory.c"])]
+        self.assertTrue(rising_to(khz, self.bus_max["ram"]), "memory table ends at SWEEP_MAX_KHZ")
+        self.assertFalse(rising_to([1, 2, 2, 3], 3))  # equal neighbours are not rising
+
     def test_tops_are_named_in_the_firmware(self):
         for test, file, top in (("adc", "test_analog.c", "ADC_MAX_HZ"), ("dac", "test_analog.c", "DAC_MAX_RATE"),
                                 ("sd", "test_io.c", "SD_MAX_KHZ"), ("uart", "test_io.c", "UART_MAX_BAUD"),
@@ -309,7 +387,7 @@ class SparkCoreRules(unittest.TestCase):
         text = self.src["test_h7.c"]
         steps = re.search(r"s_clock_steps\[\] = \{(.*?)\};", text, re.S).group(1)
         khz = [5000 * int(n) // int(p) for n, p in re.findall(r"\{(\d+), (\d+)\}", steps)]
-        self.assertEqual(khz[-1], self.bus_max["h7"])
+        self.assertTrue(rising_to(khz, self.bus_max["h7"]))
         self.assertIn(520000, khz, "the firmware's own clock is a step")
         self.assertIn("FLASH->OPTSR2_CUR", text)
         self.assertRegex(text, r"\.max_rate = boost \? khz\[CLOCK_STEPS - 1u\] : FIRMWARE_KHZ")
@@ -327,6 +405,9 @@ class SparkCoreRules(unittest.TestCase):
         text = (REPO_ROOT / "Bootloader" / "board_config.h").read_text()
         self.assertEqual(number("__spk_hyperflash_slot_b_end"),
                          build.board_macro(text, "BOARD_SLOT_B_BASE") + build.board_macro(text, "BOARD_SLOT_B_SIZE"))
+        self.assertEqual(number("__spk_hyperflash_end"),
+                         build.board_macro(text, "BOARD_HYPERFLASH_BASE") + build.board_macro(text, "BOARD_HYPERFLASH_BYTES"))
+        self.assertEqual((start - number("__spk_hyperflash_slot_b_end")) % 0x40000, 0, "a whole HyperFlash sector")
         mem = self.src["test_memory.c"]
         hexdef = lambda name: int(re.search(rf"#define {name} (0x[0-9A-F]+)u", mem).group(1), 16)
         self.assertEqual((start, end), (hexdef("FLASH_MAP") + hexdef("FLASH_TEST_OFFSET"),
