@@ -429,6 +429,15 @@ class Inspection(unittest.TestCase):
             self.assertEqual(count, 1, f"{image}:{name}")
 
 
+def sparkcore_here() -> bool:
+    """SparkCore from $SPARKCORE_DIR or .deps/, without fetching it."""
+    try:
+        build.hwtest.find_sparkcore(fetch=False)
+        return True
+    except LookupError:
+        return False
+
+
 class ChecklistDoc(unittest.TestCase):
     """docs/bringup.md must name things that exist."""
 
@@ -464,7 +473,9 @@ class ChecklistDoc(unittest.TestCase):
                 argv += ["--port", "/dev/x"]
             with redirect_stdout(io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
                 try:
-                    build.make_parser().parse_args(argv)
+                    args = build.parse_args(argv)
+                    if args.cmd == "hwtest" and sparkcore_here():  # its options come from SparkCore
+                        build.hwtest_args(args)
                 except SystemExit as error:
                     self.fail(f"bringup.md command does not parse: ./build.py {command!r} ({error})")
 

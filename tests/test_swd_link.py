@@ -266,7 +266,13 @@ class Commands(unittest.TestCase):
         self.assertNotIn("adapter", " ".join(swd_link.openocd_command("/ocd", 5, "port=SWD")))
 
     def test_link_choice(self):
-        args = lambda *a: build.make_parser().parse_args(["hwtest", "--leds", *a])
+        if not (REPO_ROOT / "tools" / "hwtest.py").is_file():
+            self.skipTest("no tools/hwtest.py")
+        try:
+            build.hwtest.find_sparkcore(fetch=False)
+        except LookupError:
+            self.skipTest("SparkCore not here: set SPARKCORE_DIR or run ./build.py hwtest")
+        args = lambda *a: build.hwtest_args(build.parse_args(["hwtest", "--leds", *a]))[1]
         with mock.patch.object(swd_link, "find_openocd", return_value="/ocd"):
             self.assertEqual(build.recovery_port(args()), "swd")
             self.assertEqual(build.recovery_port(args("--port", "/dev/x")), "/dev/x")

@@ -46,6 +46,10 @@
     {"name": "loop", "what": "DAC outputs wired to the ADC inputs", "needs": "wires J8 to P1-3 and P2-3, J6 to P1-4 and P2-4",
      "help": "DAC outputs through the output buffers, wires and input buffers into the ADC."}
   ],
+  "selections": [
+    {"name": "all-sdmmc", "aliases": ["all-no-sd"], "base": "all", "exclude": ["sd"],
+     "help": "All minus SDMMC: as --all but without the SD card test, so a board with no card can pass."}
+  ],
   "buses": [
     {"test": "h7", "what": "core clock", "unit": "kHz", "max": 550000, "note": "550 MHz only when CPUFREQ_BOOST is already set; nothing here sets it"},
     {"test": "ram", "what": "HyperBus (OCTOSPI2)", "unit": "kHz", "max": 166250, "note": "rated 100 MHz on the STM32H735; above that the limit is searched"},

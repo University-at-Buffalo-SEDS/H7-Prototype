@@ -740,30 +740,74 @@ def do_flash(ui: UI, args: argparse.Namespace) -> None:
 # Hardware tests (HwTest/, docs/hardware-tests.md)
 # ---------------------------------------------------------------------------
 
-def hwtest_configure_command(names: list[str], benches: list[str], args: argparse.Namespace) -> list[str]:
-    cmd = ["cmake", "-S", str(REPO_ROOT / "HwTest"), "-B", str(REPO_ROOT / "build" / hwtest.BUILD_DIR),
-           "-G", args.generator or "Ninja",
-           f"-DCMAKE_TOOLCHAIN_FILE={_abs(args.toolchain) or REPO_ROOT / 'cmake' / 'gcc-arm-none-eabi.cmake'}",
-           "-DCMAKE_BUILD_TYPE=Release", f"-DSPARKCORE_TESTS={';'.join(names)}",
-           f"-DSPARKCORE_BENCHMARKS={';'.join(benches)}"]
-    if getattr(args, "sparkcore", None):
-        cmd.append(f"-DFETCHCONTENT_SOURCE_DIR_SEDSSPARKCORE={args.sparkcore}")
-    elif getattr(args, "sparkcore", None) is None:
-        cmd.append("-UFETCHCONTENT_SOURCE_DIR_SEDSSPARKCORE")
-    return cmd
+def hwtest_configure_command(names: list[str], benches: list[str], args: argparse.Namespace,
+                             sparkcore: Path) -> list[str]:
+    """sparkcore: the checkout the host tool comes from; the image is built from the same one."""
+    return ["cmake", "-S", str(REPO_ROOT / "HwTest"), "-B", str(REPO_ROOT / "build" / hwtest.BUILD_DIR),
+            "-G", args.generator or "Ninja",
+            f"-DCMAKE_TOOLCHAIN_FILE={_abs(args.toolchain) or REPO_ROOT / 'cmake' / 'gcc-arm-none-eabi.cmake'}",
+            "-DCMAKE_BUILD_TYPE=Release", f"-DSPARKCORE_TESTS={';'.join(names)}",
+            f"-DSPARKCORE_BENCHMARKS={';'.join(benches)}", f"-DFETCHCONTENT_SOURCE_DIR_SEDSSPARKCORE={sparkcore}"]
 
 
-def sparkcore_choice(text: str) -> Path:
-    path = Path(text).expanduser().resolve()
-    if not (path / "cmake" / "sparkcore.cmake").is_file():
-        raise argparse.ArgumentTypeError(f"{path} is not a SparkCore checkout")
-    return path
+def hwtest_board(argv: list[str]):
+    """SparkCore's BoardTests for HwTest/board.json, from --sparkcore DIR, $SPARKCORE_DIR or the
+    commit pinned in cmake/sparkcore_fetch.cmake (fetched into .deps/ on first use)."""
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--sparkcore")
+    known, _ = pre.parse_known_args(argv)
+    try:
+        return hwtest.board(Path(known.sparkcore) if known.sparkcore else None)
+    except LookupError as error:
+        raise FriendlyError(str(error)) from None
+
+
+def hwtest_parser(board) -> argparse.ArgumentParser:
+    """./build.py hwtest: the options every SparkCore board has (tests, selections such as
+    --all-sdmmc, benchmarks, --no-tui, --follow) come from SparkCore; these are the H7's own."""
+    h = argparse.ArgumentParser(
+        prog="build.py hwtest", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Hardware test firmware on SEDS SparkCore: bare metal, without the bootloader, RTOS, SEDSnet\n"
+                    "or h7-ui. The tests, benchmarks and selections are listed in HwTest/board.json.\n"
+                    "Pick any combination of tests. Results come over SWD (any ST-Link) and USART2 (115200 8N1)\n"
+                    "and on the LEDs: green breathing = pass, red blinking = fail, amber = something skipped\n"
+                    "(with --led-fun, a pass shows the RGB breathing instead). Details: docs/hardware-tests.md.",
+        epilog="Exit code with --run: 0 pass, 1 fail or no answer, 3 incomplete (a test was skipped).\n\n"
+               "  ./build.py hwtest --leds --run\n"
+               "  ./build.py hwtest --ram --flash --run\n"
+               "  ./build.py hwtest --all --run\n"
+               "  ./build.py hwtest --all-sdmmc --run   (no SD card)\n"
+               "  ./build.py hwtest --full --run        (everything; needs the wiring)")
+    board.add_arguments(h)
+    h.add_argument("--sparkcore", metavar="DIR",
+                   help="Use a local SparkCore checkout instead of the pinned one (cmake/sparkcore_fetch.cmake).")
+    h.add_argument("--run", action="store_true",
+                   help="Program the board over SWD (replaces the bootloader and metadata copy 0), reset it and "
+                        "show the result; the run is saved in build/HwTest/runs.")
+    h.add_argument("--link", choices=["swd", "uart"], default="swd",
+                   help="swd (default): everything over the ST-Link's SWD pins, needs OpenOCD. "
+                        "uart: USART2 through an ST-Link V3 VCP.")
+    h.add_argument("--port", help="Serial device on USART2; implies --link uart.")
+    h.add_argument("--stm32prog-cli", help="STM32_Programmer_CLI path "
+                                           "(default: $STM32_PROGRAMMER_CLI, PATH, standard installs).")
+    h.add_argument("--stm32prog-connect", default=SWD_CONNECT,
+                   help=f"STM32_Programmer_CLI -c arguments (default \"{SWD_CONNECT}\").")
+    return h
+
+
+def hwtest_args(args: argparse.Namespace):
+    """(board, namespace): the hardware test options parsed into the top-level namespace."""
+    argv = list(getattr(args, "hwtest_argv", []))
+    board = hwtest_board(argv)
+    return board, hwtest_parser(board).parse_args(argv, namespace=argparse.Namespace(**vars(args)))
 
 
 def do_hwtest(ui: UI, args: argparse.Namespace) -> int:
-    names = hwtest.select([name for name in hwtest.NAMES if getattr(args, f"hw_{name}")],
-                          args.all, args.all_sdmmc, args.full)
-    benches = hwtest.select_benches(args.bench or [], args.all_bench)
+    board, args = hwtest_args(args)
+    try:
+        names, benches = board.chosen(args)
+    except ValueError as error:
+        raise FriendlyError(str(error)) from None
     if not names:
         raise FriendlyError("Choose what to test, e.g. ./build.py hwtest --ram --flash, or --all. "
                             "Use --all-sdmmc for all without an SD card, --full for the wired tests too. "
@@ -771,21 +815,18 @@ def do_hwtest(ui: UI, args: argparse.Namespace) -> int:
     build_dir = REPO_ROOT / "build" / hwtest.BUILD_DIR
     ensure_toolchain_on_path(ui)
     build_dir.mkdir(parents=True, exist_ok=True)
-    run(ui, hwtest_configure_command(names, benches, args), cwd=REPO_ROOT, what="CMake configure")
+    run(ui, hwtest_configure_command(names, benches, args, board.sparkcore_dir), cwd=REPO_ROOT, what="CMake configure")
     run(ui, ["cmake", "--build", str(build_dir), "--parallel"], cwd=REPO_ROOT, what="Build")
-    binary = require_artifact(build_dir, f"{hwtest.PROJECT}.bin")
+    binary = require_artifact(build_dir, f"{board.manifest.project}.bin")
     ui.say("ok", f"Hardware test firmware: {', '.join(names)}"
                  + (f"; benchmarks {', '.join(benches)}" if benches else "")
                  + f" ({binary.stat().st_size:,} bytes)  {binary}")
-    for line in hwtest.needs(names):
+    for line in board.needs(names):
         ui.say("step", f"Needs {line}")
     if not args.run:
         ui.say("step", "Add --run to program it and read the result.")
         return 0
 
-    sparkcore = hwtest.sparkcore_dir(build_dir, cache_value)
-    if not (sparkcore / "tools" / "sparkcore.py").is_file():
-        raise FriendlyError(f"SparkCore's host tool is missing in {sparkcore}: the HwTest build was not configured.")
     layout = load_board_layout()
     cli = require_cli(args.stm32prog_cli)
     port = recovery_port(args)
@@ -805,19 +846,19 @@ def do_hwtest(ui: UI, args: argparse.Namespace) -> int:
         what="STM32_Programmer_CLI")
     uart = None if port == swd_link.PORT else port
     plain = args.no_tui or not sys.stdout.isatty()
-    cmd = hwtest.run_command(sys.executable, sparkcore, names, benches, build_dir / "runs", uart,
-                             "" if uart else args.stm32prog_connect, plain, args.follow)
+    cmd = board.run_command(names, benches, build_dir / "runs", uart=uart,
+                            connect="" if uart else args.stm32prog_connect, plain=plain, follow=args.follow)
     code = subprocess.run(cmd, cwd=REPO_ROOT).returncode
-    if code == hwtest.NO_VERDICT:
+    verdict = board.verdict(code)
+    if code == board.NO_VERDICT:
         ui.say("err", "No result. If the LEDs show a result (green breathing = pass, red blinking = fail), check "
                       "the wiring (SWD: P6 pins 2 and 3, GND on P5 pin 3; USART2: P5/P6 pin 7). D2 steady red = "
                       "it stopped while starting the clocks.")
         return 1
-    verdict = {v: k for k, v in hwtest.EXIT_CODES.items()}.get(code)
     if verdict is None:
         raise FriendlyError(f"SparkCore's host tool failed (exit {code}).")
     ui.say({"PASS": "ok", "FAIL": "err"}.get(verdict, "warn"), f"Hardware test: {verdict}  (runs saved in "
-           f"{build_dir / 'runs'}; compare two with {sparkcore / 'tools' / 'sparkcore.py'} compare A.json B.json)")
+           f"{build_dir / 'runs'}; compare two with {board.compare_hint(build_dir / 'runs')})")
     return code
 
 
@@ -1135,57 +1176,11 @@ def make_parser() -> argparse.ArgumentParser:
     f.add_argument("--manual-reset", action="store_true",
                    help="Do not reset over SWD in the app stage; press RESET when prompted.")
 
-    h = sub.add_parser(
-        "hwtest", help="Build (and --run) a small firmware that tests the board itself, part by part.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Hardware test firmware on SEDS SparkCore: bare metal, without the bootloader, RTOS, SEDSnet\n"
-                    "or h7-ui. The tests and benchmarks are listed in HwTest/board.json.\n"
-                    "Pick any combination of tests. Results come over SWD (any ST-Link) and USART2 (115200 8N1)\n"
-                    "and on the LEDs: green breathing = pass, red blinking = fail, amber = something skipped\n"
-                    "(with --led-fun, a pass shows the RGB breathing instead). Details: docs/hardware-tests.md.",
-        epilog="Exit code with --run: 0 pass, 1 fail or no answer, 3 incomplete (a test was skipped).\n\n"
-               "  ./build.py hwtest --leds --run\n"
-               "  ./build.py hwtest --ram --flash --run\n"
-               "  ./build.py hwtest --all --run\n"
-               "  ./build.py hwtest --all-sdmmc --run   (no SD card)\n"
-               "  ./build.py hwtest --full --run        (everything; needs the wiring)")
-    which_tests = h.add_argument_group("tests")
-    which_tests.add_argument("--all", action="store_true",
-                             help="Every test that needs no wiring: "
-                                  + ", ".join(hwtest.select([], True)) + ".")
-    which_tests.add_argument("--all-sdmmc", "--all-no-sd", action="store_true",
-                             help="All minus SDMMC: as --all but without the SD card test, so a board "
-                                  "with no card can pass.")
-    which_tests.add_argument("--full", action="store_true",
-                             help="Every test, also those that need wiring. Connect first: "
-                                  + "; ".join(hwtest.needs(hwtest.NAMES)) + "; and an SD card.")
-    for test in hwtest.TESTS:
-        which_tests.add_argument(f"--{test.name}", dest=f"hw_{test.name}", action="store_true",
-                                 help=test.help + (f" Needs {test.needs}." if test.needs else ""))
-    benchmarks = h.add_argument_group("benchmarks (run only when every chosen test passed)")
-    benchmarks.add_argument("--bench", nargs="+", choices=hwtest.BENCH_NAMES, metavar="NAME",
-                            help="Benchmarks to build in and run: " + ", ".join(
-                                f"{b.name}" + (f" (needs the {b.requires} test)" if b.requires else "")
-                                for b in hwtest.BENCHES) + ".")
-    benchmarks.add_argument("--all-bench", action="store_true", help="Every benchmark.")
-    h.add_argument("--sparkcore", type=sparkcore_choice, metavar="DIR",
-                   help="Use a local SparkCore checkout instead of the pinned release (cmake/sparkcore_fetch.cmake).")
-    h.add_argument("--run", action="store_true",
-                   help="Program the board over SWD (replaces the bootloader and metadata copy 0), reset it and "
-                        "show the result; the run is saved in build/HwTest/runs.")
-    h.add_argument("--follow", action="store_true",
-                   help="With --run --no-tui: keep printing after the result (live ADC voltages) until Ctrl-C.")
-    h.add_argument("--no-tui", action="store_true",
-                   help="With --run: print the board's text and exit with the result, instead of the live view "
-                        "that stays open until q. Automatic when the output is not a terminal.")
-    h.add_argument("--link", choices=["swd", "uart"], default="swd",
-                   help="swd (default): everything over the ST-Link's SWD pins, needs OpenOCD. "
-                        "uart: USART2 through an ST-Link V3 VCP.")
-    h.add_argument("--port", help="Serial device on USART2; implies --link uart.")
-    h.add_argument("--stm32prog-cli", help="STM32_Programmer_CLI path "
-                                           "(default: $STM32_PROGRAMMER_CLI, PATH, standard installs).")
-    h.add_argument("--stm32prog-connect", default=SWD_CONNECT,
-                   help=f"STM32_Programmer_CLI -c arguments (default \"{SWD_CONNECT}\").")
+    # The hardware test's options come from SparkCore (hwtest_parser), so they are
+    # parsed only when it runs: everything after "hwtest" goes to it.
+    sub.add_parser("hwtest", add_help=False,
+                   help="Build (and --run) a small firmware that tests the board itself, part by part "
+                        "(./build.py hwtest -h).")
 
     o = sub.add_parser("ota", help="USB OTA through the h7-ui tool.")
     add_mode(o)
@@ -1233,8 +1228,18 @@ def make_parser() -> argparse.ArgumentParser:
     return p
 
 
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    """Everything after "hwtest" is the hardware test's (hwtest_parser)."""
+    parser = make_parser()
+    args, rest = parser.parse_known_args(argv)
+    if rest and args.cmd != "hwtest":
+        parser.error(f"unrecognized arguments: {' '.join(rest)}")
+    args.hwtest_argv = rest
+    return args
+
+
 def main(argv: Optional[list[str]] = None) -> int:
-    args = make_parser().parse_args(argv)
+    args = parse_args(argv)
     ui = UI(args.emoji)
     handlers = {"build": lambda: do_build(ui, options_from_args(args)), "flash": lambda: do_flash(ui, args),
                 "hwtest": lambda: do_hwtest(ui, args),

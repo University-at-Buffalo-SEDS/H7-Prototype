@@ -12,6 +12,7 @@ desktop.ini
 
 # Build directories and generated files
 /build/
+/.deps/
 /build*/
 /Debug/
 /Release/

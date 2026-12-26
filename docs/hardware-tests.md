@@ -7,11 +7,14 @@ same HyperBus drivers as the bootloader.
 
 It is built on [SEDS SparkCore](https://github.com/University-at-Buffalo-SEDS/SEDSSparkCore),
 the SEDS hardware test and benchmark framework, pinned in
-`cmake/sparkcore_fetch.cmake` (v0.1.1). SparkCore brings the runner, the
-result protocol, the benchmarks, the live view and saved runs; `HwTest/` holds
-what is about this board: `board.json` (the tests, benchmarks and bus limits),
-the test functions in `HwTest/src/` and the port (`port.c`, `bench_port.c`).
-`--sparkcore DIR` builds against a local SparkCore checkout.
+`cmake/sparkcore_fetch.cmake` (`SPARKCORE_REF`, a commit). SparkCore brings
+the runner, the result protocol, the benchmarks, the live view, saved runs and
+the options of `./build.py hwtest` itself; `HwTest/` holds what is about this
+board: `board.json` (the tests, selections such as `--all-sdmmc`, benchmarks and
+bus limits), the test functions in `HwTest/src/` and the port (`port.c`,
+`bench_port.c`). `tools/hwtest.py` only finds SparkCore: `--sparkcore DIR`, then
+`$SPARKCORE_DIR`, then the pinned commit in `.deps/sparkcore-<commit>`
+(cloned there on first use). The image is built from the same checkout.
 
 ```sh
 ./build.py hwtest -h                  # lists every test
@@ -56,8 +59,8 @@ and the board's raw output below. Tab moves between the panes, Up/Down and the
 mouse wheel scroll, `f` follows the running test, `r` runs again, `q` closes.
 
 Every run is saved as text and JSON in `build/HwTest/runs/`. Open one again or
-compare two with SparkCore's tool (`build/HwTest/_deps/sedssparkcore-src/tools/sparkcore.py
-view|compare`); `sparkcore.py sim --board HwTest` shows the view without a board.
+compare two with SparkCore's tool (`.deps/sparkcore-<commit>/tools/sparkcore.py
+view|compare`; `./build.py hwtest` prints the exact command); `sparkcore.py sim --board HwTest` shows the view without a board.
 
 Benchmarks (`--bench NAME...`, `--all-bench`) run only when every chosen test
 passed (SparkCore `docs/benchmarks.md`).
@@ -203,7 +206,7 @@ Notes:
 Without a card, `--sd` is skipped and everything else runs; the overall result
 is then `INCOMPLETE` because the socket was not tested. `--all-sdmmc` (also
 `--all-no-sd`) is `--all` minus the SD card test, so a board without a card can
-end in `PASS`. The main firmware does
+end in `PASS`; it is a selection in `HwTest/board.json`. The main firmware does
 not need a card either: it starts, and only SD logging is off until one is
 inserted.
 
@@ -212,5 +215,6 @@ inserted.
 Add it to `tests` in `HwTest/board.json` (name, what, help, timeout, needs),
 write `void test_<name>_run(void)` in `HwTest/src/`, and add a row to the table
 above. `./build.py hwtest` gets its option from `board.json`;
-`tests/test_hwtest.py` checks that every test has its function. Porting rules:
+`tests/test_hwtest.py` checks that every test has its function (with
+SparkCore's own port check when SparkCore is there: `SPARKCORE_DIR=...`). Porting rules:
 SparkCore `docs/porting.md`.
