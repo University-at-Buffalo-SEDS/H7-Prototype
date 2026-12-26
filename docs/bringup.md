@@ -163,7 +163,7 @@ linked for the wrong slot.
 
 Expected output:
 
-- `LCRP revision 2, bootloader version 5, signing off …` (the CAPS line);
+- `LCRP revision 2, bootloader version 8, signing off …` (the CAPS line);
 - `stage 2: H7-Prototype.slotA.launchcore.img v1.0.0, <n> bytes, UNSIGNED …`
   and a warning that a no-sign bench bootloader checks no signatures;
 - a progress bar. Over USART2 it runs at about 11 KiB/s, so the Debug image
@@ -387,26 +387,27 @@ it within reach the first time.
 Run this step on a **signing** bootloader, so the signature check is part of the
 test: `./build.py flash --release`.
 
-1. *The update.* Build the next version and send it:
+1. *The update.* Build the next version (one above `H7_BOOTLOADER_VERSION` in
+   `CMakeLists.txt`, 8 at the moment) and send it:
 
    ```sh
-   ./build.py build --release --bootloader-version 6
+   ./build.py build --release --bootloader-version 9
    ./build.py ota --release --port /dev/ttyACM1
    ```
 
    The board resets twice: into the old bootloader, which checks the bundle, then
    into the new one. After about 10 s the app confirms both. `h7-ui status` shows
-   `Bootloader 6`, and still does after a power cycle.
-2. *Wrong key.* Make a throwaway key and build version 7 with it:
+   `Bootloader 9`, and still does after a power cycle.
+2. *Wrong key.* Make a throwaway key and build version 10 with it:
 
    ```sh
    mkdir -p /tmp/h7-wrong
    .venv/bin/python ../SEDSLauchCore/tools/launchcore_keys.py new --key-file /tmp/h7-wrong/wrong.lckey
-   ./build.py build --release --bootloader-version 7 --signing-key /tmp/h7-wrong/wrong.lckey --public-key /tmp/h7-wrong/wrong.pub
+   ./build.py build --release --bootloader-version 10 --signing-key /tmp/h7-wrong/wrong.lckey --public-key /tmp/h7-wrong/wrong.pub
    ./build.py ota --release --port /dev/ttyACM1 --bootloader
    ```
 
-   Expected: the app comes back and the bootloader is still version 6.
+   Expected: the app comes back and the bootloader is still version 9.
 3. *Power loss.* Send an update and switch the supply off right after the reset,
    before the app has confirmed. The board must come back with the old version.
 

@@ -3,6 +3,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import shutil
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -79,8 +80,36 @@ class ParserTests(unittest.TestCase):
         # (empty = LaunchCore's team key) so an old value never lingers in the cache.
         for flag in ("-DH7_SIGNING=OFF", "-DH7_SIGNING_KEY_FILE=", "-DH7_SIGNING_PUBLIC_KEYS="):
             self.assertIn(flag, cmd)
-        self.assertFalse(any("APP_VERSION" in c or "BOOTLOADER_VERSION" in c or "ENCRYPTION_KEY_FILE" in c
-                             for c in cmd))
+        self.assertFalse(any("APP_VERSION" in c or "ENCRYPTION_KEY_FILE" in c for c in cmd))
+        # The bootloader version goes back to CMakeLists.txt's value, never a cached one.
+        self.assertIn("-UH7_BOOTLOADER_VERSION", cmd)
+        self.assertFalse(any(c.startswith("-DH7_BOOTLOADER_VERSION") for c in cmd))
+
+    def test_reconfigure_over_an_old_cache_gets_the_current_bootloader_version(self):
+        """A build/ configured when the version was 7 gets CMakeLists.txt's value on the next
+        ./build.py build: real CMake, with the version's own line from CMakeLists.txt."""
+        cmake = shutil.which("cmake")
+        if cmake is None:
+            self.skipTest("cmake not installed")
+        line = re.search(r"(?m)^set\(H7_BOOTLOADER_VERSION .*$", (REPO_ROOT / "CMakeLists.txt").read_text()).group(0)
+        current = re.search(r'"(\d+)"', line).group(1)
+        cached = lambda build_dir: re.search(r"(?m)^H7_BOOTLOADER_VERSION:STRING=(\d+)$",
+                                             (build_dir / "CMakeCache.txt").read_text()).group(1)
+        version_args = [c for c in build.configure_command(build.options_from_args(parse("build")))
+                        if "H7_BOOTLOADER_VERSION" in c]
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = Path(tmp, "src"), Path(tmp, "build")
+            src.mkdir()
+            (src / "CMakeLists.txt").write_text(f"cmake_minimum_required(VERSION 3.20)\nproject(v NONE)\n{line}\n")
+            configure = lambda *args: subprocess.run([cmake, "-S", str(src), "-B", str(out), *args],
+                                                     check=True, capture_output=True)
+            configure("-DH7_BOOTLOADER_VERSION=7")  # an old build directory
+            self.assertEqual(cached(out), "7")
+            configure()  # what a plain reconfigure did before: the old value stays
+            self.assertEqual(cached(out), "7")
+            configure(*version_args)
+            self.assertEqual(cached(out), current)
+        self.assertGreater(int(current), 7)
 
     def test_signing_defaults_per_mode(self):
         signing = lambda *argv: build.options_from_args(parse("build", *argv)).signing

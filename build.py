@@ -361,8 +361,12 @@ def configure_command(opts: BuildOptions) -> list[str]:
         cmd.append(f"-DH7_ENCRYPTION_KEY_FILE={opts.key_file}")
     if opts.app_version is not None:
         cmd.append(f"-DLAUNCHCORE_APP_VERSION={opts.app_version}")
+    # Without --bootloader-version: back to the value in CMakeLists.txt, not the
+    # last configure's (a stale cached version would make OTA skip the new bootloader).
     if opts.bootloader_version is not None:
         cmd.append(f"-DH7_BOOTLOADER_VERSION={opts.bootloader_version}")
+    else:
+        cmd.append("-UH7_BOOTLOADER_VERSION")
     return cmd
 
 
