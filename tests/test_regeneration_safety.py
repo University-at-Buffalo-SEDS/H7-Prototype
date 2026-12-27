@@ -78,18 +78,73 @@ class RegenerationSafety(unittest.TestCase):
                          sorted(v for k, v in ioc.items() if re.match(r"^Mcu\.IP\d+$", k)))
 
 
+# U2 (REF3430) drives VREF+. The MCU's own reference buffer (VREFBUF) drives the same pin, so
+# enabling it would damage the board: no source names it, its clock enable or its address.
+VREFBUF = re.compile(r"VREFBUF|RCC_VREF_CLK|RCC_APB4(?:LP)?ENR_VREF|APB4_GRP1_PERIPH_VREF|0x58003C0", re.IGNORECASE)
+VREFBUF_FOLDERS = ("App", "Core", "Bootloader", "HwTest", "FileX", "USBX", "AZURE_RTOS", "cmake")
+VREFBUF_SUFFIXES = (".c", ".h", ".cpp", ".s", ".S", ".ld", ".txt", ".cmake", ".py", ".json")
+# VREFBUF_CSR and VREFBUF_CCR (RM0468): never in a built image.
+VREFBUF_WORDS = (0x58003C00, 0x58003C04)
+
+
+def vrefbuf_files(root):
+    files = [Path(root) / "H7-Prototype.ioc"]
+    for folder in VREFBUF_FOLDERS:
+        files += [f for f in (Path(root) / folder).rglob("*") if f.is_file() and f.suffix in VREFBUF_SUFFIXES]
+    return files
+
+
+def vrefbuf_lines(root):
+    """'path:line' of every source line under root that names VREFBUF."""
+    return [f"{f.relative_to(Path(root))}:{n}" for f in vrefbuf_files(root)
+            for n, line in enumerate(f.read_text(errors="replace").splitlines(), 1) if VREFBUF.search(line)]
+
+
+def image_holds_vrefbuf(image):
+    data = Path(image).read_bytes()
+    return any(word.to_bytes(4, "little") in data for word in VREFBUF_WORDS)
+
+
 class TestExternalReference(unittest.TestCase):
     def test_nothing_uses_vrefbuf(self):
         """U2 (REF3430) drives VREF+. The MCU's own reference buffer (VREFBUF)
         drives the same pin, so enabling it would damage the board."""
-        banned = re.compile(r"VREFBUF|RCC_VREF_CLK|RCC_APB4(?:LP)?ENR_VREF|APB4_GRP1_PERIPH_VREF|0x58003C0", re.IGNORECASE)
-        files = [Path(ROOT) / "H7-Prototype.ioc"]
-        for folder in ("App", "Core", "Bootloader", "HwTest", "FileX", "USBX", "AZURE_RTOS", "cmake"):
-            files += [f for f in (Path(ROOT) / folder).rglob("*") if f.suffix in (".c", ".h", ".cpp", ".s", ".txt", ".cmake")]
-        self.assertGreater(len(files), 50)
-        used = [f"{f.relative_to(Path(ROOT))}:{n}" for f in files
-                for n, line in enumerate(f.read_text(errors="replace").splitlines(), 1) if banned.search(line)]
-        self.assertEqual(used, [])
+        self.assertGreater(len(vrefbuf_files(ROOT)), 50)
+        self.assertEqual(vrefbuf_lines(ROOT), [])
+
+    def test_the_source_check_finds_what_it_must(self):
+        """A planted VREFBUF line fails in every kind of source the HwTest image is built from
+        (SparkCore checked these before its rules became generic)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            planted = {"HwTest/src/a.c": "VREFBUF->CSR |= VREFBUF_CSR_ENVR;", "HwTest/src/b.S": "ldr r0, =0x58003C00",
+                       "HwTest/hwtest.ld": "VREFBUF_REG = 0x58003C00;", "HwTest/board.json": '"x": "RCC_APB4ENR_VREFEN"',
+                       "HwTest/gen.py": "RCC_VREF_CLK_ENABLE = 1", "App/c.h": "__HAL_RCC_VREF_CLK_ENABLE();",
+                       "cmake/d.cmake": "# APB4_GRP1_PERIPH_VREF"}
+            for name, line in planted.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(line + "\n")
+            (root / "H7-Prototype.ioc").write_text("")
+            self.assertEqual(sorted(u.split(":")[0] for u in vrefbuf_lines(root)), sorted(planted))
+
+    def test_the_image_check_finds_what_it_must(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "a.bin"
+            image.write_bytes(b"\x00" * 16 + (0x58003C00).to_bytes(4, "little"))
+            self.assertTrue(image_holds_vrefbuf(image))
+            image.write_bytes(b"\x00" * 16 + (0x58003C04).to_bytes(4, "little") + (0x46007400).to_bytes(4, "little"))
+            self.assertTrue(image_holds_vrefbuf(image))  # VREFBUF_CCR
+            image.write_bytes(b"\x00" * 16 + (0x58003800).to_bytes(4, "little"))
+            self.assertFalse(image_holds_vrefbuf(image))
+
+    def test_built_images_hold_no_vrefbuf_address(self):
+        """Built images (app, slot B, bootloader, HwTest; build/*/*.bin, or the files in
+        H7_IMAGES=a.bin:b.bin) never hold the VREFBUF register addresses."""
+        given = [Path(p) for p in os.environ.get("H7_IMAGES", "").split(os.pathsep) if p]
+        images = given or sorted((Path(ROOT) / "build").glob("*/*.bin"))
+        if not images:
+            self.skipTest("no built images (./build.py build, or set H7_IMAGES)")
+        self.assertEqual([str(i) for i in images if image_holds_vrefbuf(i)], [])
 
 
 if __name__ == "__main__":
