@@ -77,7 +77,7 @@ between the two.
 
 ## LaunchCore version
 
-`cmake/launchcore_fetch.cmake` pins LaunchCore to the `v4.1.0` release (`ae6c7b2`):
+`cmake/launchcore_fetch.cmake` pins LaunchCore to the `v4.2.0` release (`543945e`):
 
 - Ed25519-signed images, bundles and provisioning records;
 - a provisioning record in internal flash sector 6;
@@ -86,7 +86,10 @@ between the two.
 - two bootloader copies behind the frozen first stage;
 - every bootloader storage read guarded against a flash word torn by a power
   loss (`LAUNCHCORE_FLASH_TORN_BUS_FAULT 1`: the bus fault counts as damaged
-  data, so the other metadata page or slot is used instead of a hard fault).
+  data, so the other metadata page or slot is used instead of a hard fault);
+- a strict store write checks the older bank's history in one scan of each
+  bank, not one whole-store read per older record (4.2.0; the bootloader does
+  not use the strict writers and is unchanged).
 
 To build against a checkout instead: `./build.py build --launchcore
 ../SEDSLauchCore`. Each build directory remembers it; `--launchcore pinned` goes back.
