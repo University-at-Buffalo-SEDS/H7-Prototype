@@ -191,6 +191,7 @@ can take. To choose yourself, use the buttons in the UI or `--application`,
 
 - `.seds` is the same package format for every SEDS board (LaunchCore
   `docs/seds_package.md`); the board's name is inside. These packages contain both slot images and the bootloader bundle, all signed (Release/flight) or all unsigned (Debug, for no-sign bench bootloaders). `manifest.json` records which.
+- The image's version label comes from `./build.py build --app-version M.m.p`. A build without it gets `LAUNCHCORE_APP_VERSION` from CMakeLists.txt (1.0.0), never the last build's value; `--bootloader-version` works the same way with `H7_BOOTLOADER_VERSION`.
 - The board resets into the new slot and the bootloader validates it.
 - The app confirms itself once the ground link is up (a host command arrived, at least 5 s uptime), or
   after 10 s of healthy running (App/Inc/boot_confirm.h). Three unconfirmed boots roll back.

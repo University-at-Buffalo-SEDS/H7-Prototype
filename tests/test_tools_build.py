@@ -80,10 +80,11 @@ class ParserTests(unittest.TestCase):
         # (empty = LaunchCore's team key) so an old value never lingers in the cache.
         for flag in ("-DH7_SIGNING=OFF", "-DH7_SIGNING_KEY_FILE=", "-DH7_SIGNING_PUBLIC_KEYS="):
             self.assertIn(flag, cmd)
-        self.assertFalse(any("APP_VERSION" in c or "ENCRYPTION_KEY_FILE" in c for c in cmd))
-        # The bootloader version goes back to CMakeLists.txt's value, never a cached one.
-        self.assertIn("-UH7_BOOTLOADER_VERSION", cmd)
-        self.assertFalse(any(c.startswith("-DH7_BOOTLOADER_VERSION") for c in cmd))
+        self.assertFalse(any("ENCRYPTION_KEY_FILE" in c for c in cmd))
+        # Both versions go back to CMakeLists.txt's value, never a cached one.
+        for name in ("H7_BOOTLOADER_VERSION", "LAUNCHCORE_APP_VERSION"):
+            self.assertIn(f"-U{name}", cmd)
+            self.assertFalse(any(c.startswith(f"-D{name}") for c in cmd))
 
     def test_reconfigure_over_an_old_cache_gets_the_current_bootloader_version(self):
         """A build/ configured when the version was 7 gets CMakeLists.txt's value on the next
@@ -110,6 +111,30 @@ class ParserTests(unittest.TestCase):
             configure(*version_args)
             self.assertEqual(cached(out), current)
         self.assertGreater(int(current), 7)
+
+    def test_reconfigure_after_app_version_gets_the_default_label(self):
+        """A build with --app-version 1.0.1 and then a plain ./build.py build labels the
+        second image with CMakeLists.txt's version, not 1.0.1: real CMake, real line."""
+        cmake = shutil.which("cmake")
+        if cmake is None:
+            self.skipTest("cmake not installed")
+        line = re.search(r"(?m)^set\(LAUNCHCORE_APP_VERSION .*$", (REPO_ROOT / "CMakeLists.txt").read_text()).group(0)
+        default = re.search(r'"(\d+\.\d+\.\d+)"', line).group(1)
+        cached = lambda build_dir: re.search(r"(?m)^LAUNCHCORE_APP_VERSION:STRING=(\S+)$",
+                                             (build_dir / "CMakeCache.txt").read_text()).group(1)
+        version_args = lambda *argv: [c for c in build.configure_command(build.options_from_args(parse("build", *argv)))
+                                      if "LAUNCHCORE_APP_VERSION" in c]
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = Path(tmp, "src"), Path(tmp, "build")
+            src.mkdir()
+            (src / "CMakeLists.txt").write_text(f"cmake_minimum_required(VERSION 3.20)\nproject(v NONE)\n{line}\n")
+            configure = lambda *args: subprocess.run([cmake, "-S", str(src), "-B", str(out), *args],
+                                                     check=True, capture_output=True)
+            configure(*version_args("--app-version", "1.0.1"))
+            self.assertEqual(cached(out), "1.0.1")
+            configure(*version_args())
+            self.assertEqual(cached(out), default)
+        self.assertNotEqual(default, "1.0.1")
 
     def test_signing_defaults_per_mode(self):
         signing = lambda *argv: build.options_from_args(parse("build", *argv)).signing

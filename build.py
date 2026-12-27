@@ -359,14 +359,12 @@ def configure_command(opts: BuildOptions) -> list[str]:
         cmd.append(f"-DFETCHCONTENT_SOURCE_DIR_SEDSLAUNCHCORE={path}")
     if opts.key_file is not None:
         cmd.append(f"-DH7_ENCRYPTION_KEY_FILE={opts.key_file}")
-    if opts.app_version is not None:
-        cmd.append(f"-DLAUNCHCORE_APP_VERSION={opts.app_version}")
-    # Without --bootloader-version: back to the value in CMakeLists.txt, not the
-    # last configure's (a stale cached version would make OTA skip the new bootloader).
-    if opts.bootloader_version is not None:
-        cmd.append(f"-DH7_BOOTLOADER_VERSION={opts.bootloader_version}")
-    else:
-        cmd.append("-UH7_BOOTLOADER_VERSION")
+    # Without --app-version or --bootloader-version: back to the value in CMakeLists.txt,
+    # not the last configure's. A stale app version labels the next image with an old
+    # build's number; a stale bootloader version makes OTA skip the new bootloader.
+    for name, value in (("LAUNCHCORE_APP_VERSION", opts.app_version),
+                        ("H7_BOOTLOADER_VERSION", opts.bootloader_version)):
+        cmd.append(f"-U{name}" if value is None else f"-D{name}={value}")
     return cmd
 
 
@@ -1108,9 +1106,11 @@ def add_build_options(sp: argparse.ArgumentParser) -> None:
                          "setting: its option is --no-encrypt.")
     sp.add_argument("--key-file", help="Development E2E key compiled in as the fallback for boards without "
                                        "a provisioned key (default config/dev_e2e.key; refused with --flight).")
-    sp.add_argument("--app-version", help="Application version M.m.p (default 1.0.0).")
+    sp.add_argument("--app-version", help="Application version M.m.p (default: LAUNCHCORE_APP_VERSION in "
+                                          "CMakeLists.txt, 1.0.0; an earlier build's value is not kept).")
     sp.add_argument("--bootloader-version", type=int,
-                    help="Bootloader version, integer >= 3 (default 3).")
+                    help="Bootloader version, integer >= 3 (default: H7_BOOTLOADER_VERSION in CMakeLists.txt; "
+                         "an earlier build's value is not kept).")
     sign = sp.add_mutually_exclusive_group()
     sign.add_argument("--sign", dest="sign", action="store_const", const=True, default=None,
                       help="Signing bootloader + signed images even for Debug.")

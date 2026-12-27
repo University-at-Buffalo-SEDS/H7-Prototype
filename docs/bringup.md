@@ -136,7 +136,7 @@ With a serial port on USART2 it can also be checked by itself:
 ```
 
 Expected (Debug, no-sign bench bootloader): `LCRP revision 2, bootloader
-version 4, signing off (keys none), slot A 0x90040000, write align 16,
+version 8, signing off (keys none), slot A 0x90040000, write align 16,
 provisioning up to 1024 bytes, device UID <24 hex digits, zero padded>`. A
 Release or flight bootloader reports `signing on` and the team key's id.
 
@@ -205,7 +205,7 @@ before it jumps. The app reads it once (`App/Src/h7_boot_info.c`).
 
 | Check | How | Expected | If it fails, look at |
 |---|---|---|---|
-| Block valid | `CLI -c port=SWD mode=HOTPLUG -r32 0x20000000 0x60 > bi.txt`, then `./build.py decode bootinfo bi.txt` | `magic_ok True`, `crc_ok True`, `version 1.0`, `bootloader_version 5` | A debugger that loaded the app directly, without the bootloader, leaves no block. The app then runs without HyperRAM (32 KiB fallback heap) and without the XIP writer. |
+| Block valid | `CLI -c port=SWD mode=HOTPLUG -r32 0x20000000 0x60 > bi.txt`, then `./build.py decode bootinfo bi.txt` | `magic_ok True`, `crc_ok True`, `version 1.1`, `bootloader_version 8` | A debugger that loaded the app directly, without the bootloader, leaves no block. The app then runs without HyperRAM (32 KiB fallback heap) and without the XIP writer. |
 | `h7_boot_info_valid()` | Same block. In GDB (watchdog frozen): `p h7_boot_info_valid()` | `true` | `launchcore_boot_info_read()` status: magic, CRC or version |
 | `h7_boot_hyperram_ok()` | `hyperram_ok True`; `h7-ui status --port /dev/ttyACM1`: Flags include `HyperRAM OK` | `true` | Step 1 HyperRAM row. `h7-ui status` "HyperRAM heap free" is near 0 when it failed. |
 | `h7_boot_hyperflash_ok()` | `hyperflash_ok True`; Flags include `HyperFlash OK`; `s_hyperflash_ok` = 1 | `true` | Step 1 HyperFlash row. `board_tag_ok` must be `True` (tag "H7HB"), or `hb_flash_adopt` has no probe results. |
@@ -221,7 +221,7 @@ before it jumps. The app reads it once (`App/Src/h7_boot_info.c`).
 1. Read the active vector table: `CLI -c port=SWD mode=HOTPLUG -r32 0xE000ED08 4`
    (SCB_VTOR). Expect `90040400`.
 2. Run `h7-ui status --port /dev/ttyACM1`. Expect `Active slot A`,
-   `App version 1.0.0`, `Bootloader 3`, and Flags without
+   `App version 1.0.0`, `Bootloader 8`, and Flags without
    `boot pending confirm`.
 3. Build a new version and send it:
 
@@ -235,7 +235,7 @@ before it jumps. The app reads it once (`App/Src/h7_boot_info.c`).
 
    Expected output:
 
-   - `board: slot A app 1.0.0 bootloader 2`
+   - `board: slot A app 1.0.0 bootloader 8`
    - `sending …slot B…`
    - progress
    - FINISH ok; the board resets about 500 ms later
