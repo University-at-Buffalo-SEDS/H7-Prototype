@@ -14,6 +14,14 @@ set(SEDSNET_ENV_CARGO_PROFILE_RELEASE_EMBEDDED_OPT_LEVEL "3" CACHE STRING "" FOR
 set(SEDSNET_ENABLE_CRYPTOGRAPHY ON CACHE BOOL
     "Enable the board HASH-backed SEDSNet cryptography provider" FORCE)
 
+# SEDSnet 11 delta batching and the zstd workspace stay out of this board's
+# build; h7_telemetry.c also sets batch_max_delay_ms = 0 (off). Without
+# honest-codec-caps (implied only by those features) the link capability
+# bits are those of SEDSnet 10.0.x.
+set(SEDSNET_BATCH_DELTA OFF CACHE BOOL "" FORCE)
+set(SEDSNET_BATCH_ZSTD OFF CACHE BOOL "" FORCE)
+set(SEDSNET_ZSTD_WORKSPACE OFF CACHE BOOL "" FORCE)
+
 include("${CMAKE_SOURCE_DIR}/cmake/sedsnet_source.cmake")
 
 if(SEDSNET_COMPACT_PACKET_STORE AND NOT EXISTS "${SEDSNET_DIR}/src/packet_store.rs")

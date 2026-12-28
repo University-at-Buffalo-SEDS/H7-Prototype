@@ -175,6 +175,21 @@ Requirements:
   - `--no-venv` or `H7_NO_VENV=1` uses the current Python instead; `./build.py clean --venv` deletes the environment.
 - the Arm GCC toolchain and Rust with the `thumbv7em-none-eabihf` target (SEDSnet is fetched and built by CMake)
 
+## SEDSnet version
+
+The firmware builds SEDSnet `main` (11.0.0 or later), fetched at configure;
+`ui/` takes SEDSnet from crates.io (`ui/Cargo.toml`) and moves to 11.0.0 once
+that release is published there (`tests/test_tools_build.py` checks that the
+two use the same major version). Configure stops with a
+message when the selected firmware source predates 11.0.0
+(`cmake/prepare_sedsnet.cmake`), as a stale 10.x offline cache would.
+SEDSnet 11's delta batching is off: the build sets `SEDSNET_BATCH_DELTA`,
+`SEDSNET_BATCH_ZSTD` and `SEDSNET_ZSTD_WORKSPACE` off
+(`cmake/sedsnet_fetch.cmake`) and `App/Src/h7_telemetry.c` sets
+`batch_max_delay_ms = 0` in the runtime tuning, which it reads from the SDK
+first so the fields 11.0.0 added keep their defaults. Frames and link
+capability bits are those of SEDSnet 10.0.x.
+
 ## OTA over SEDSnet (USB)
 
 Use the UI's Firmware tab, or the CLI:

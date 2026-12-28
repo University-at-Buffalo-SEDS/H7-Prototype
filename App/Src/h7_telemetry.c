@@ -221,6 +221,14 @@ static bool router_create(void)
      * for copies of the previous run's and drops them. */
     uint32_t entropy;
     if (HAL_RNG_GenerateRandomNumber(&hrng, &entropy) == HAL_OK) seds_set_boot_entropy(entropy);
+    /* SEDSnet 11 delta batching stays off: data frames leave at once, as
+     * with 10.0.x. The firmware is also built without SEDSNET_BATCH_DELTA
+     * (cmake/sedsnet_fetch.cmake). Start from the SDK's tuning so the other
+     * fields (the struct grew in 11.0.0) keep their defaults; 0 is off. */
+    SedsRuntimeTuningConfig tuning;
+    if (seds_get_runtime_tuning_config(&tuning) != SEDS_OK) return false;
+    tuning.batch_max_delay_ms = 0U;
+    if (seds_set_runtime_tuning_config(&tuning) != SEDS_OK) return false;
 #if H7_ENABLE_ENCRYPTION
     uint8_t key[32];
     uint32_t key_id;

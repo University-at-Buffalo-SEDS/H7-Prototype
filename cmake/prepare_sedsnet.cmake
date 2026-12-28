@@ -21,6 +21,17 @@ foreach(_identity_api IN ITEMS seds_endpoint_identity seds_dtype_identity
     endif()
 endforeach()
 
+# h7_telemetry.c sets SedsRuntimeTuningConfig.batch_max_delay_ms, which
+# SEDSnet 11.0.0 added (the C struct grew by four fields). A stale 10.x cache
+# or override would not compile against it; say why before the build does.
+string(FIND "${_sedsnet_identity_header}" "batch_max_delay_ms" _batch_field_found)
+if(_batch_field_found EQUAL -1)
+    message(FATAL_ERROR
+        "Selected SEDSnet predates 11.0.0 (SedsRuntimeTuningConfig has no batch_max_delay_ms). "
+        "This firmware requires SEDSnet 11.0.0 or later main. Refresh main online or "
+        "provide a current on-disk source. Selected source: ${SEDSNET_SOURCE_DIR}")
+endif()
+
 file(COPY_FILE "${SEDSNET_SCHEMA_FILE}"
      "${SEDSNET_SOURCE_DIR}/telemetry_config.json" ONLY_IF_DIFFERENT)
 
