@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "SEDSnet"
-version = "10.0.1"
+version = "11.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "731441486eb0b5d12bd5434604ab3e4011e6cfe2094fb34cad231c3d8ea83fd5"
+checksum = "4695193ddf765a48f61e14805af0c3224bad1dc514894199366d3d7d7468278c"
 dependencies = [
  "crc32fast",
  "sedsnet_macros",

@@ -178,9 +178,9 @@ Requirements:
 ## SEDSnet version
 
 The firmware builds SEDSnet `main` (11.0.0 or later), fetched at configure;
-`ui/` takes SEDSnet from crates.io (`ui/Cargo.toml`) and moves to 11.0.0 once
-that release is published there (`tests/test_tools_build.py` checks that the
-two use the same major version). Configure stops with a
+`ui/` takes SEDSnet 11.0.0 from crates.io (`ui/Cargo.toml`;
+`tests/test_tools_build.py` checks that the two use the same major version).
+`ui/` builds SEDSnet without `batch-delta`, so it never sends batches either. Configure stops with a
 message when the selected firmware source predates 11.0.0
 (`cmake/prepare_sedsnet.cmake`), as a stale 10.x offline cache would.
 SEDSnet 11's delta batching is off: the build sets `SEDSNET_BATCH_DELTA`,
