@@ -30,7 +30,7 @@ pub fn colour_wheel(ui: &mut Ui, enabled: bool, diameter: f32, hue: &mut f32, sa
         }
     }
     let name = "Colour";
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ColorButton, enabled, name));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColorWell, enabled, name));
     let shade = |c: Color32| if enabled { c } else { c.gamma_multiply(0.3) };
     let at = |hue: f32, saturation: f32| centre + radius * saturation * vec2((hue * TAU).cos(), -(hue * TAU).sin());
     let mut mesh = egui::Mesh::default();

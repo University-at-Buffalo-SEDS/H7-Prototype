@@ -144,7 +144,7 @@ pub fn badge(ui: &mut Ui, tone: Tone, text: &str) -> Response {
     let t = RichText::new(text.to_uppercase()).size(11.0).extra_letter_spacing(0.4).color(ink);
     let galley = egui::WidgetText::from(t).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
     let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 18.0, 22.0), egui::Sense::hover());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
     ui.painter().rect(rect, 11, colour(fill), line(border), egui::StrokeKind::Inside);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, ink);
     response
@@ -235,7 +235,7 @@ pub fn check(ui: &mut Ui, enabled: bool, on: &mut bool, text: &str) -> Response 
 pub fn lamp(ui: &mut Ui, on: bool, ink: Color32, name: &str, sense: egui::Sense) -> Response {
     let size = ui.spacing().interact_size.y.min(28.0);
     let (rect, response) = ui.allocate_exact_size(vec2(size, size), sense);
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, name));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, name));
     let p = ui.painter();
     let fill = if on { ink } else { colour(SURFACE_2) };
     let edge = if on { ink } else { ink.gamma_multiply(0.5) };
@@ -253,14 +253,14 @@ pub fn text_field(ui: &mut Ui, enabled: bool, text: &mut String, width: f32, hin
         .hint_text(hint)
         .margin(egui::Margin::symmetric(GAP as i8, 0))
         .min_size(vec2(0.0, BUTTON_MIN_HEIGHT))
-        .vertical_align(egui::Align::Center);
+        .align(egui::Align2::LEFT_CENTER);
     ui.add_enabled(enabled, edit)
 }
 
 /// A page in the navigation rail.
 pub fn nav_item(ui: &mut Ui, on: bool, text: &str, icon: impl FnOnce(&egui::Painter, egui::Rect, Stroke)) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), BUTTON_MIN_HEIGHT), egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, text));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, text));
     let p = ui.painter();
     let ink = if on { colour(NAV[2]) } else { colour(0xcbd5e1) };
     if on {

@@ -689,16 +689,16 @@ impl App {
         }
     }
 
-    fn layout(&mut self, ctx: &egui::Context) {
+    fn layout(&mut self, ui: &mut egui::Ui) {
         let panel = |fill, margin: f32| egui::Frame::new().fill(colour(fill)).inner_margin(margin);
-        if ctx.content_rect().width() >= RAIL_FROM_WIDTH {
-            egui::SidePanel::left("rail")
-                .exact_width(RAIL_WIDTH)
+        if ui.ctx().content_rect().width() >= RAIL_FROM_WIDTH {
+            egui::Panel::left("rail")
+                .exact_size(RAIL_WIDTH)
                 .resizable(false)
                 .frame(panel(BAR, GROUP_GAP))
-                .show(ctx, |ui| self.navigation(ui));
+                .show(ui, |ui| self.navigation(ui));
         } else {
-            egui::TopBottomPanel::top("tabs").frame(panel(BAR, GAP)).show(ctx, |ui| {
+            egui::Panel::top("tabs").frame(panel(BAR, GAP)).show(ui, |ui| {
                 egui::ScrollArea::horizontal().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for tab in TABS {
@@ -708,13 +708,13 @@ impl App {
                 });
             });
         }
-        egui::TopBottomPanel::top("header")
+        egui::Panel::top("header")
             .show_separator_line(false)
             .frame(panel(PAGE, PADDING))
-            .show(ctx, |ui| self.header(ui));
+            .show(ui, |ui| self.header(ui));
         let mut page = panel(PAGE, PADDING);
         page.inner_margin.top = 0;
-        egui::CentralPanel::default().frame(page).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(page).show(ui, |ui| {
             let _page = egui::ScrollArea::vertical().id_salt(self.tab.title()).auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = GROUP_GAP;
                 match self.tab {
@@ -831,7 +831,7 @@ impl App {
                     .char_limit(16)
                     .desired_width(CONTROL_WIDTH)
                     .min_size(vec2(0.0, BUTTON_MIN_HEIGHT))
-                    .vertical_align(egui::Align::Center),
+                    .align(egui::Align2::LEFT_CENTER),
             );
         });
         ui.horizontal_wrapped(|ui| {
@@ -1709,10 +1709,10 @@ fn led_row(ui: &mut egui::Ui, leds: &mut [bool; LED_COUNT], sense: egui::Sense) 
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_events();
-        self.layout(ctx);
-        ctx.request_repaint_after(Duration::from_millis(250));
+        self.layout(ui);
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
 }
 
@@ -1830,7 +1830,7 @@ mod tests {
                 for tab in TABS {
                     app.tab = tab;
                     let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 800.0)));
-                    let _ = ctx.run(egui::RawInput { screen_rect, ..Default::default() }, |ctx| app.layout(ctx));
+                    ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| app.layout(ui)).textures_delta.clear();
                 }
             }
         };
@@ -1858,7 +1858,7 @@ mod tests {
             app.seq = vec![SeqStep { leds: [true; LED_COUNT], duration_ms: 65_535 }; steps];
             for _ in 0..3 {
                 let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
-                let _ = ctx.run(egui::RawInput { screen_rect, ..Default::default() }, |ctx| app.layout(ctx));
+                ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| app.layout(ui)).textures_delta.clear();
             }
             (app.hidden_height, app.step_width)
         };
